@@ -1880,4 +1880,53 @@ mod gpu {
         }
         assert!(saw_own_positive, "expected at least one wave64>32 on wave32-host case to run own_bits::find");
     }
+
+    /// `v_cvt_pkrtz_f16_f32` lowered via hardware `dx.op.legacyF32ToF16`
+    /// matches the software `f16_bits(f, true)` path bit for bit across zero,
+    /// signed zero, rounding boundaries, overflow, infinities, subnormals, and
+    /// quiet/signaling NaNs with multiple payloads on both the host GPU and WARP.
+    #[test]
+    fn hw_rtz_f16_matches_software_bit_for_bit() {
+        let body = [(0x2Fu32 << 25) | (2u32 << 9) | u32::from(vgpr(1))];
+        let sw_shader =
+            super::super::lower::with_host_hw_f16_rtz(false, || build_valu_cs(&body));
+        let hw_shader =
+            super::super::lower::with_host_hw_f16_rtz(true, || build_valu_cs(&body));
+        assert!(
+            hw_shader.dxil.len() < sw_shader.dxil.len(),
+            "hardware legacyF32ToF16 DXIL ({}) should be smaller than software ({})",
+            hw_shader.dxil.len(),
+            sw_shader.dxil.len()
+        );
+        let cases: &[[u32; 4]] = &[
+            [0x0000_0000, 0x8000_0000, 0, 0], // (+0.0, -0.0)
+            [0x3F80_0000, 0xBF80_0000, 0, 0], // (+1.0, -1.0)
+            [0x3F7F_FFFF, 0xBF7F_FFFF, 0, 0], // just below ±1.0 -> 0x3bff, 0xbbff (RTZ)
+            [0x477F_E000, 0xC77F_E000, 0, 0], // ±65504.0 -> 0x7bff, 0xfbff
+            [0x4780_0000, 0xC780_0000, 0, 0], // ±65536.0 overflow -> 0x7bff, 0xfbff (RTZ)
+            [0x7F80_0000, 0xFF80_0000, 0, 0], // (+Inf, -Inf) -> 0x7c00, 0xfc00
+            [0x3800_0000, 0x3380_0000, 0, 0], // f16 subnormals 2^-15 (0x0200), 2^-24 (0x0001)
+            [0x0000_0001, 0x8000_0001, 0, 0], // ±f32 denormals -> +0.0, -0.0
+            [0x7FC0_0000, 0xFFC0_0000, 0, 0], // canonical ±qNaN -> 0x7e00, 0xfe00
+            [0x7FD5_4000, 0xFFEA_A000, 0, 0], // ±qNaN with non-zero top payload bits
+            [0x7F80_2000, 0xFFBF_E000, 0, 0], // ±sNaN with top payload bits
+            [0x7F80_0001, 0xFF80_0001, 0, 0], // ±sNaN with only low payload bits -> 0x7e00, 0xfe00
+        ];
+        let mut sw_results: Vec<(String, [u32; 4], u32)> = Vec::new();
+        run_cases(&sw_shader, cases, |backend, case, got| {
+            sw_results.push((backend.to_string(), case, got));
+        });
+        let mut idx = 0usize;
+        run_cases(&hw_shader, cases, |backend, case, got| {
+            let (ref sw_backend, sw_case, want) = sw_results[idx];
+            idx += 1;
+            assert_eq!(backend, sw_backend);
+            assert_eq!(case, sw_case);
+            assert_eq!(
+                got, want,
+                "{backend}: hw legacyF32ToF16 mismatch for ({:#010x}, {:#010x}): got {got:#010x}, want {want:#010x}",
+                case[0], case[1]
+            );
+        });
+    }
 }

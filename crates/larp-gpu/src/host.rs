@@ -3833,6 +3833,9 @@ fn create() -> windows::core::Result<Host> {
             override_env = ?native_f16_override,
             "host device: native 16-bit shader ops"
         );
+        // NVIDIA (0x10DE) lowers D3D12 `dx.op.legacyF32ToF16` with RTZ
+        // semantics; `LARP_HW_F16_RTZ=1` allows opt-in testing on other GPUs.
+        larp_shader::emit::set_host_hw_f16_rtz(nvidia && !is_software);
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
