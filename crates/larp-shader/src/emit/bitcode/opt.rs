@@ -467,8 +467,12 @@ impl Module {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
+            // `merge`, `retype_float_phis`, and `drop_dead_insts` change no
+            // branch target, so the dominator tree holds until `prune` or
+            // `simplify_cfg` changes the CFG.
+            let mut tree = None;
             for _ in 0..4 {
-                let mut changed = self.merge(passes, effects);
+                let mut changed = self.merge(passes, effects, &mut tree);
                 let mut reached = None;
                 if passes & FOLD != 0 {
                     changed |= self.retype_float_phis();
@@ -486,6 +490,9 @@ impl Module {
                     let simplified = self.simplify_cfg(reached);
                     if simplified {
                         dead_clean = false;
+                    }
+                    if pruned || simplified {
+                        tree = None;
                     }
                     changed |= simplified;
                 } else if changed {
@@ -1162,12 +1169,13 @@ impl Module {
     }
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
-    /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32, effects: &[Effect]) -> bool {
+    /// dominator tree (`tree`, made here when the caller has none). Returns whether anything
+    /// changed.
+    fn merge(&mut self, passes: u32, effects: &[Effect], tree: &mut Option<Tree>) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
-        let tree = self.dominator_tree();
+        let tree = &*tree.get_or_insert_with(|| self.dominator_tree());
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
@@ -1215,6 +1223,9 @@ impl Module {
         let mut read = InstSet::default();
         let mut facts = Facts::new(self.insts.len());
         let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
+        // (the keys of `joins` taken back for the next block's: it is only looked up in)
+        let mut key: Vec<(usize, V)> = Vec::new();
+        let mut spare_keys: Vec<Vec<(usize, V)>> = Vec::new();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
@@ -1261,7 +1272,7 @@ impl Module {
             read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                joins.clear();
+                spare_keys.extend(joins.drain().map(|(k, _)| k));
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -1270,7 +1281,7 @@ impl Module {
                     let Op::Phi(incoming) = &self.insts[p as usize].op else {
                         continue;
                     };
-                    let mut key: Vec<(usize, V)> = Vec::with_capacity(incoming.len() + 1);
+                    key.clear();
                     for &(v, from) in incoming {
                         key.push((from, resolve(&repl, v)));
                     }
@@ -1284,7 +1295,8 @@ impl Module {
                             changed = true;
                         }
                         None => {
-                            joins.insert(key, V::Inst(p));
+                            let next = spare_keys.pop().unwrap_or_default();
+                            joins.insert(std::mem::replace(&mut key, next), V::Inst(p));
                         }
                     }
                 }
@@ -2625,6 +2637,50 @@ mod tests {
             // Unused helper function & unused constant table must be dropped.
             assert!(!m1.funcs.iter().any(|f| f.name == "dx.op.unusedHelper"));
             assert!(!m1.globals.iter().any(|g| g.name == "dead_tbl"));
+        }
+    }
+
+    /// The dominator tree `optimise` keeps across `merge` rounds (until `prune` makes a branch
+    /// go one way) writes the module a tree made anew for every round writes.
+    #[test]
+    fn a_tree_kept_across_rounds_writes_what_a_fresh_tree_writes() {
+        for seed in 0..60u64 {
+            let mut kept = build_random_module(seed);
+            kept.optimise(ALL);
+            let mut fresh = build_random_module(seed);
+            let effects = fresh.effects();
+            let mut dead_clean = false;
+            for _ in 0..4 {
+                let mut changed = fresh.merge(ALL, &effects, &mut None);
+                changed |= fresh.retype_float_phis();
+                let pruned = fresh.prune();
+                changed |= pruned;
+                if changed {
+                    dead_clean = false;
+                }
+                let reached = if !dead_clean {
+                    dead_clean = true;
+                    Some(fresh.drop_dead_insts(&effects))
+                } else {
+                    None
+                };
+                let simplified = fresh.simplify_cfg(reached);
+                if simplified {
+                    dead_clean = false;
+                }
+                changed |= simplified;
+                if !changed {
+                    break;
+                }
+            }
+            if !dead_clean {
+                fresh.drop_dead_insts(&effects);
+            }
+            fresh.drop_unused_functions();
+            fresh.drop_unused_tables();
+            kept.single_latches();
+            fresh.single_latches();
+            assert_eq!(kept.write(), fresh.write(), "seed {seed}");
         }
     }
 
