@@ -5366,12 +5366,6 @@ impl<'a> Lower<'a> {
 
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
-        if !rtz && host_uses_native_f16() {
-            self.s.flags |= flags::NATIVE_LOW_PRECISION;
-            let f16t = self.s.m.half();
-            let h = self.s.m.cast(c, Cast::FpTrunc, f, f16t);
-            return self.half_to_i32(h);
-        }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
@@ -5380,6 +5374,22 @@ impl<'a> Lower<'a> {
         let sign = self.s.m.bin(c, Bin::And, t, m);
         let m = k(self, 0x7FFF_FFFF);
         let a = self.s.m.bin(c, Bin::And, x, m);
+        let infinity = k(self, 0x7F80_0000);
+        if !rtz && host_uses_native_f16() {
+            self.s.flags |= flags::NATIVE_LOW_PRECISION;
+            let f16t = self.s.m.half();
+            let h = self.s.m.cast(c, Cast::FpTrunc, f, f16t);
+            let r = self.half_to_i32(h);
+            // Hardware `fptrunc` canonicalizes NaNs; preserve the sign and top
+            // quieted payload bits to match RDNA2 and the software path below.
+            let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+            let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+            let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+            let payload = self.s.m.bin(c, Bin::And, payload, low10);
+            let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+            let nan = self.s.m.bin(c, Bin::Or, nan, sign);
+            return self.s.m.select(c, is_nan, nan, r);
+        }
         // Normal halves: the exponent rebased, the mantissa rounded.
         let bias = k(self, 0x3800_0000);
         let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
@@ -5397,7 +5407,6 @@ impl<'a> Lower<'a> {
         let (inf, big) = (k(self, 0x7C00), k(self, if rtz { 0x7BFF } else { 0x7C00 }));
         let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
         let normal = self.s.m.select(c, over, big, normal);
-        let infinity = k(self, 0x7F80_0000);
         let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
         let normal = self.s.m.select(c, is_inf, inf, normal);
         // Denormal halves: the mantissa shifted into units of 2^-24.
@@ -16929,6 +16938,43 @@ mod int_image_load_tests {
         assert_eq!(fpexts, 0, "omod = 0 should stay in native half without fpext");
         assert_eq!(fptruncs, 0, "omod = 0 should stay in native half without fptrunc");
         assert_eq!(muls, 1, "omod = 0 should emit one native half mul");
+    }
+
+    #[test]
+    fn native_f16_cvt_preserves_nan_payload_via_select() {
+        // v_cvt_f16_f32 v0, v1 (VOP1 opcode 0x00a): hardware fptrunc plus integer NaN
+        // payload preservation select (sign | 0x7E00 | ((abs >> 13) & 0x3FF)).
+        let dxil = with_native_f16(true, || emit_image_load_cs(&[vop1(0x00a, 0, 256 + 1)]));
+        let (_, _, fptruncs, _, _) = inspect_f16_ops(&dxil);
+        assert_eq!(fptruncs, 1, "expected native fptrunc float->half");
+        let (mut iugt_cmps, mut selects) = (0usize, 0usize);
+        let mut i32_consts = Vec::new();
+        let mut i32_ty: Option<u64> = None;
+        let mut ty_idx = 0u64;
+        let mut cur_const_ty = None;
+        dxil_records(&dxil, |block, code, ops| match (block, code) {
+            (Some(17), 1) => {}
+            (Some(17), 7) if ops.first() == Some(&32) => {
+                i32_ty = Some(ty_idx);
+                ty_idx += 1;
+            }
+            (Some(17), c) if c != 19 => ty_idx += 1,
+            (Some(11), 1) if !ops.is_empty() => cur_const_ty = Some(ops[0]),
+            (Some(11), 4) if cur_const_ty == i32_ty && !ops.is_empty() => {
+                // Decode LLVM signed VBR encoding: even = positive, odd = negative.
+                let raw = ops[0];
+                let val = if raw & 1 == 0 { (raw >> 1) as i64 } else { -((raw >> 1) as i64) };
+                i32_consts.push(val as u32);
+            }
+            (Some(12), 28) if ops.get(2) == Some(&34) => iugt_cmps += 1, // pred::IUGT = 34
+            (Some(12), 29) => selects += 1,                              // Op::Select
+            _ => {}
+        });
+        assert!(iugt_cmps >= 1, "expected integer IUGT NaN check against 0x7F80_0000");
+        assert!(selects >= 1, "expected NaN-preserving select");
+        assert!(i32_consts.contains(&0x7F80_0000), "missing infinity threshold: {i32_consts:#x?}");
+        assert!(i32_consts.contains(&0x7E00), "missing quiet NaN mask: {i32_consts:#x?}");
+        assert!(i32_consts.contains(&0x3FF), "missing 10-bit payload mask: {i32_consts:#x?}");
     }
 
     #[test]
