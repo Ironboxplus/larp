@@ -79,6 +79,8 @@ pub(crate) struct Usage {
     pub wave_ops: bool,
     /// A 64-bit integer, as a result or an operand.
     pub int64: bool,
+    /// A native 16-bit value (`half` or `i16`), as a result or an operand.
+    pub native_low_precision: bool,
     /// A typed load of several components from a UAV.
     pub typed_uav_loads: bool,
     /// A handle from the view heap.
@@ -664,12 +666,18 @@ impl Module {
             return false;
         };
         let to_float = matches!(to_ty, TypeDef::Float);
+        let to_half = matches!(to_ty, TypeDef::Half);
         match self.consts.get(c as usize).map(|(_, k)| k) {
             Some(Const::Int(bits)) if to_float && self.int_bits(from) == Some(32) => {
                 let b32 = *bits as u32;
                 !((b32 & 0x7fc0_0000) == 0x7f80_0000 && (b32 & 0x003f_ffff) != 0)
             }
+            Some(Const::Int(bits)) if to_half && self.int_bits(from) == Some(16) => {
+                let b16 = *bits as u16;
+                !((b16 & 0x7e00) == 0x7c00 && (b16 & 0x01ff) != 0)
+            }
             Some(Const::Float(_)) if self.int_bits(to) == Some(32) => true,
+            Some(Const::Half(_)) if self.int_bits(to) == Some(16) => true,
             Some(Const::Undef) => true,
             _ => false,
         }
@@ -690,7 +698,9 @@ impl Module {
     /// rejecting signaling-NaN integer bit patterns into `f32`.
     fn const_bitcast(&mut self, v: V, from: Ty, to: Ty) -> Option<V> {
         let V::Const(c) = v else { return None };
-        let to_float = matches!(self.types.get(to.0 as usize)?, TypeDef::Float);
+        let to_ty = self.types.get(to.0 as usize)?;
+        let to_float = matches!(to_ty, TypeDef::Float);
+        let to_half = matches!(to_ty, TypeDef::Half);
         match self.consts.get(c as usize)?.1 {
             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
                 let b32 = bits as u32;
@@ -699,8 +709,18 @@ impl Module {
                 }
                 Some(self.f32(b32))
             }
+            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
+                let b16 = bits as u16;
+                if (b16 & 0x7e00) == 0x7c00 && (b16 & 0x01ff) != 0 {
+                    return None;
+                }
+                Some(self.f16(b16))
+            }
             Const::Float(bits) if self.int_bits(to) == Some(32) => {
                 Some(self.int_const(to, i64::from(bits as i32)))
+            }
+            Const::Half(bits) if self.int_bits(to) == Some(16) => {
+                Some(self.int_const(to, i64::from(bits as i16)))
             }
             Const::Undef => Some(self.undef(to)),
             _ => None,
@@ -783,6 +803,49 @@ impl Module {
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
+                    (Bin::LShr, _, Some(sh)) if sh > 0 && sh < u64::from(bits) => {
+                        // Extracting the upper half of a packed pair `lo | (hi << 16)` where
+                        // `lo` fits strictly in the lower `sh` bits gives `hi` directly when
+                        // `hi` already fits in `bits - sh` bits.
+                        let sh32 = sh as u32;
+                        let fits_below = |v: V, width: u32| -> bool {
+                            let limit = mask(width);
+                            if let Some((_, k)) = self.int_k(v) {
+                                return k <= limit;
+                            }
+                            let V::Inst(idx) = v else { return false };
+                            match self.insts[idx as usize].op {
+                                Op::Cast(Cast::ZExt, inner) => {
+                                    self.int_bits(self.type_of(inner)).is_some_and(|w| w <= width)
+                                }
+                                Op::Bin(Bin::And, lhs, rhs) => {
+                                    self.int_k(lhs).is_some_and(|(_, k)| k <= limit)
+                                        || self.int_k(rhs).is_some_and(|(_, k)| k <= limit)
+                                }
+                                _ => false,
+                            }
+                        };
+                        if let V::Inst(oi) = a
+                            && let Op::Bin(Bin::Or, x, y) = self.insts[oi as usize].op
+                        {
+                            let check_pair = |lo: V, hi: V| -> Option<V> {
+                                if !fits_below(lo, sh32) {
+                                    return None;
+                                }
+                                let V::Inst(si) = hi else { return None };
+                                let Op::Bin(Bin::Shl, val, s) = self.insts[si as usize].op else {
+                                    return None;
+                                };
+                                (self.int_k(s).is_some_and(|(_, k)| k == sh)
+                                    && fits_below(val, bits - sh32))
+                                .then_some(val)
+                            };
+                            if let Some(v) = check_pair(x, y).or_else(|| check_pair(y, x)) {
+                                return Some(v);
+                            }
+                        }
+                        None
+                    }
                     _ => None,
                 }
             }
@@ -932,6 +995,53 @@ impl Module {
                             && self.type_of(z) == ty
                         {
                             return Some(z);
+                        }
+                        // Truncating a packed pair `lo | (hi << k)` (with `k >= to`) or a value
+                        // masked with all low `to` bits set preserves only `lo`.
+                        if op == Cast::Trunc
+                            && let V::Inst(y) = x
+                        {
+                            let to_mask = mask(to);
+                            let inner = match self.insts[y as usize].op {
+                                Op::Bin(Bin::And, v, m)
+                                    if self.int_k(m).is_some_and(|(_, k)| k & to_mask == to_mask) =>
+                                {
+                                    Some(v)
+                                }
+                                Op::Bin(Bin::And, m, v)
+                                    if self.int_k(m).is_some_and(|(_, k)| k & to_mask == to_mask) =>
+                                {
+                                    Some(v)
+                                }
+                                Op::Bin(Bin::Or, a, b) => {
+                                    let high_only = |v: V| -> bool {
+                                        let V::Inst(si) = v else { return false };
+                                        let Op::Bin(Bin::Shl, _, s) = self.insts[si as usize].op else {
+                                            return false;
+                                        };
+                                        self.int_k(s).is_some_and(|(_, k)| k >= u64::from(to))
+                                    };
+                                    if high_only(b) {
+                                        Some(a)
+                                    } else if high_only(a) {
+                                        Some(b)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some(inner) = inner {
+                                if let V::Inst(z) = inner
+                                    && let Op::Cast(Cast::ZExt | Cast::SExt, src) = self.insts[z as usize].op
+                                    && self.type_of(src) == ty
+                                {
+                                    return Some(src);
+                                }
+                                self.insts[i as usize].op = Op::Cast(Cast::Trunc, inner);
+                                *changed = true;
+                                return None;
+                            }
                         }
                         None
                     }
@@ -2004,6 +2114,7 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let low16 = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         let mut call_kind = Vec::with_capacity(self.funcs.len());
         let mut annotate_id = None;
         for (idx, f) in self.funcs.iter().enumerate() {
@@ -2054,7 +2165,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native_low_precision |= low16(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let vt = self.type_of(v);
+                    u.int64 |= wide(vt);
+                    u.native_low_precision |= low16(vt);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
@@ -2510,6 +2626,85 @@ mod tests {
             assert!(!m1.funcs.iter().any(|f| f.name == "dx.op.unusedHelper"));
             assert!(!m1.globals.iter().any(|g| g.name == "dead_tbl"));
         }
+    }
+
+    #[test]
+    fn native_f16_pack_unpack_and_usage() {
+        let mut m = Module::default();
+        let i8t = m.int(8);
+        let i16t = m.int(16);
+        let i32t = m.int(32);
+        let f16t = m.half();
+        let void = m.void();
+        let ptr_i8 = m.ptr(i8t);
+        let h_ty = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let r_ty = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        let _main = m.function("main", main_ty, None, true);
+        let f_load_ty = m.func_ty(r_ty, vec![i32t, h_ty, i32t, i32t, i8t, i32t]);
+        m.ptr(f_load_ty);
+        let f_load = m.function("dx.op.rawBufferLoad.i32", f_load_ty, Some(Attr::ReadOnly), false);
+        let f_store_ty = m.func_ty(void, vec![i32t, h_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        m.ptr(f_store_ty);
+        let f_store = m.function("dx.op.rawBufferStore.i32", f_store_ty, Some(Attr::NoUnwind), false);
+        let b = m.new_block();
+        let undef_h = m.undef(h_ty);
+        let undef32 = m.undef(i32t);
+        let c0 = m.i32(0);
+        let c16 = m.i32(16);
+        let mask15 = m.i8(15);
+        let four = m.i32(4);
+        let op_load = m.i32(139);
+        let op_store = m.i32(140);
+        let h_one = m.f16(0x3C00);
+        let h_two = m.f16(0x4000);
+        let k_i16 = m.int_const(i16t, 0x3C00);
+        let loaded = m.call(b, f_load, vec![op_load, undef_h, c0, undef32, mask15, four]);
+        let raw0 = m.extract(b, loaded, 0);
+        let raw1 = m.extract(b, loaded, 1);
+
+        // Pack two 16-bit half values into a 32-bit dword and unpack both halves back.
+        let lo16 = m.cast(b, Cast::Trunc, raw0, i16t);
+        let hi16 = m.cast(b, Cast::Trunc, raw1, i16t);
+        let lo_h = m.cast(b, Cast::Bitcast, lo16, f16t);
+        let hi_h = m.cast(b, Cast::Bitcast, hi16, f16t);
+        let lo_h_add = m.bin(b, Bin::Add, lo_h, h_one); // + 1.0h
+        let hi_h_add = m.bin(b, Bin::Add, hi_h, h_two); // + 2.0h
+        let lo_bits = m.cast(b, Cast::Bitcast, lo_h_add, i16t);
+        let hi_bits = m.cast(b, Cast::Bitcast, hi_h_add, i16t);
+        let lo_z = m.cast(b, Cast::ZExt, lo_bits, i32t);
+        let hi_z = m.cast(b, Cast::ZExt, hi_bits, i32t);
+        let hi_sh = m.bin(b, Bin::Shl, hi_z, c16);
+        let packed = m.bin(b, Bin::Or, lo_z, hi_sh);
+
+        // Unpacking the low and high halves should collapse directly to lo_bits / hi_bits.
+        let unpacked_lo = m.cast(b, Cast::Trunc, packed, i16t);
+        let unpacked_hi_32 = m.bin(b, Bin::LShr, packed, c16);
+        let unpacked_hi = m.cast(b, Cast::Trunc, unpacked_hi_32, i16t);
+
+        let out_lo = m.cast(b, Cast::ZExt, unpacked_lo, i32t);
+        let out_hi = m.cast(b, Cast::ZExt, unpacked_hi, i32t);
+        // Also fold constant bitcast i16 <-> half.
+        let k_half = m.cast(b, Cast::Bitcast, k_i16, f16t);
+        let k_back = m.cast(b, Cast::Bitcast, k_half, i16t);
+        let k_out = m.cast(b, Cast::ZExt, k_back, i32t);
+        m.call(b, f_store, vec![op_store, undef_h, c0, undef32, out_lo, out_hi, k_out, c0, mask15, four]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(ALL);
+        let u = m.usage();
+        assert!(u.native_low_precision);
+
+        // The intermediate Shl/Or/LShr pack-unpack round-trip must be completely eliminated.
+        let ops: Vec<&Op> = m.blocks[b].body.iter().map(|&idx| &m.insts[idx as usize].op).collect();
+        assert!(!ops.iter().any(|op| matches!(op, Op::Bin(Bin::Shl | Bin::Or | Bin::LShr, _, _))), "pack/unpack not eliminated: {ops:?}");
+        // Constant i16 -> half -> i16 must fold to constant 0x3C00.
+        let store_args = ops.iter().find_map(|op| match op {
+            Op::Call(f, args) if f_store == V::Func(*f) => Some(args),
+            _ => None,
+        }).expect("store present");
+        assert_eq!(m.int_k(store_args[6]), Some((32, 0x3C00)));
     }
 
     #[test]

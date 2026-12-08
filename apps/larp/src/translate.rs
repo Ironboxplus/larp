@@ -187,6 +187,9 @@ pub fn run(
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     });
     larp_shader::emit::set_host_nvidia(nvidia);
+    if std::env::var("LARP_HOST_NATIVE_F16").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on" | "yes")) {
+        larp_shader::emit::set_host_uses_native_f16(true);
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
