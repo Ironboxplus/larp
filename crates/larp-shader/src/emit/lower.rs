@@ -11975,16 +11975,11 @@ impl<'a> Lower<'a> {
             let h = l.f16_narrow(f);
             l.write_half(inst, h, guard)
         };
-        let native_f16 = host_uses_native_f16() && self.mode16 != Some(3);
+        // Keep the f32 path whenever `v.omod != 0` so output-modifier scaling
+        // happens in f32 before final half narrowing (matching `float_result`
+        // at half overflow and subnormal boundaries).
+        let native_f16 = host_uses_native_f16() && self.mode16 != Some(3) && v.omod == 0;
         let half_result = |l: &mut Self, mut h: V| -> Result<(), Why> {
-            match v.omod {
-                0 => {}
-                k => {
-                    let bits = [0x3C00u16, 0x4000, 0x4400, 0x3800][usize::from(k)];
-                    let factor = l.s.m.f16(bits);
-                    h = l.s.m.bin(l.cur, Bin::Mul, h, factor);
-                }
-            }
             if v.clamp {
                 h = l.unary_f16(7, h);
             }
@@ -16769,6 +16764,171 @@ mod int_image_load_tests {
         let names = dxil_names(&emit_image_load_cs(&[vop1(0x005, 0, 256 + 5)]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+    }
+
+    const fn vop3_omod(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16, omod: u8) -> [u32; 2] {
+        [
+            0x35 << 26 | (op as u32 & 0x3FF) << 16 | vdst as u32,
+            (omod as u32 & 3) << 27
+                | (src2 as u32 & 0x1FF) << 18
+                | (src1 as u32 & 0x1FF) << 9
+                | (src0 as u32 & 0x1FF),
+        ]
+    }
+
+    fn with_native_f16<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+        let prev = super::TEST_HOST_NATIVE_F16.replace(Some(enabled));
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        super::TEST_HOST_NATIVE_F16.set(prev);
+        match out {
+            Ok(v) => v,
+            Err(e) => std::panic::resume_unwind(e),
+        }
+    }
+
+    /// Inspects FP16/FP32 multiply and cast records plus float/half constants in emitted DXIL.
+    fn inspect_f16_ops(dxil: &[u8]) -> (usize, usize, usize, Vec<u32>, Vec<u16>) {
+        let mut float_ty: Option<u64> = None;
+        let mut half_ty: Option<u64> = None;
+        let mut ty_idx = 0u64;
+        let mut cur_const_ty = None;
+        let mut f32_consts = Vec::new();
+        let mut f16_consts = Vec::new();
+        let (mut muls, mut fpexts, mut fptruncs) = (0usize, 0usize, 0usize);
+        dxil_records(dxil, |block, code, ops| match (block, code) {
+            (Some(17), 1) => {} // TYPE_CODE_NUMENTRY
+            (Some(17), 3) => {
+                float_ty = Some(ty_idx);
+                ty_idx += 1;
+            }
+            (Some(17), 10) => {
+                half_ty = Some(ty_idx);
+                ty_idx += 1;
+            }
+            (Some(17), c) if c != 19 => {
+                // Skip TYPE_CODE_STRUCT_NAME (19); every other record defines one type entry.
+                ty_idx += 1;
+            }
+            (Some(11), 1) if !ops.is_empty() => cur_const_ty = Some(ops[0]),
+            (Some(11), 6) if !ops.is_empty() => {
+                if cur_const_ty == float_ty {
+                    f32_consts.push(ops[0] as u32);
+                } else if cur_const_ty == half_ty {
+                    f16_consts.push(ops[0] as u16);
+                }
+            }
+            (Some(12), 2) if ops.get(2) == Some(&2) => muls += 1, // Bin::Mul
+            (Some(12), 3) if ops.get(2) == Some(&8) => fpexts += 1, // Cast::FpExt
+            (Some(12), 3) if ops.get(2) == Some(&7) => fptruncs += 1, // Cast::FpTrunc
+            _ => {}
+        });
+        (muls, fpexts, fptruncs, f32_consts, f16_consts)
+    }
+
+    /// Reference IEEE-754 half-precision helpers for boundary value checks.
+    fn f16_to_f32_ref(bits: u16) -> f32 {
+        let sign = u32::from(bits >> 15) << 31;
+        let exp = u32::from((bits >> 10) & 0x1F);
+        let frac = u32::from(bits & 0x3FF);
+        let f = if exp == 0 {
+            if frac == 0 {
+                sign
+            } else {
+                let v = (frac as f32) * 2.0f32.powi(-24);
+                return if sign != 0 { -v } else { v };
+            }
+        } else if exp == 31 {
+            sign | 0x7F80_0000 | (frac << 13)
+        } else {
+            sign | ((exp + 112) << 23) | (frac << 13)
+        };
+        f32::from_bits(f)
+    }
+
+    fn f32_to_f16_rne_ref(v: f32) -> u16 {
+        let x = v.to_bits();
+        let sign = ((x >> 16) & 0x8000) as u16;
+        let abs = x & 0x7FFF_FFFF;
+        if abs > 0x7F80_0000 {
+            return sign | 0x7E00 | ((abs >> 13) as u16 & 0x3FF);
+        }
+        if abs >= 0x4780_0000 {
+            return sign | 0x7C00;
+        }
+        if abs < 0x3880_0000 {
+            let e = (abs >> 23) as i32;
+            if e == 0 {
+                return sign;
+            }
+            let mant = (abs & 0x7F_FFFF) | 0x80_0000;
+            let shift = (126 - e).min(31) as u32;
+            let q = mant >> shift;
+            let half_bit = (mant >> (shift - 1)) & 1;
+            let sticky = u32::from((mant & ((1u32 << (shift - 1)) - 1)) != 0);
+            let up = half_bit & (sticky | (q & 1));
+            return sign | (q + up) as u16;
+        }
+        let exp = abs - 0x3800_0000;
+        let round = exp + 0x0FFF + ((exp >> 13) & 1);
+        sign | (round >> 13) as u16
+    }
+
+    #[test]
+    fn native_f16_omod_overflow_boundary_preserves_f32_order() {
+        // Concrete overflow boundary: 350.0h (0x5D78) * 200.0h (0x5A40) with omod = 0.5 (div:2).
+        // Operation -> omod -> half-round yields 70,000 * 0.5 = 35,000.0 (finite 0x7846), whereas
+        // rounding to half before omod overflows 70,000 to +inf (0x7C00) and stays +inf.
+        let (a_h, b_h) = (0x5D78u16, 0x5A40u16);
+        assert_eq!(f16_to_f32_ref(a_h), 350.0);
+        assert_eq!(f16_to_f32_ref(b_h), 200.0);
+        let f32_then_omod = f32_to_f16_rne_ref(f16_to_f32_ref(a_h) * f16_to_f32_ref(b_h) * 0.5);
+        let half_then_omod = f32_to_f16_rne_ref(f16_to_f32_ref(f32_to_f16_rne_ref(f16_to_f32_ref(a_h) * f16_to_f32_ref(b_h))) * 0.5);
+        assert_eq!(f32_then_omod, 0x7846);
+        assert_eq!(half_then_omod, 0x7C00);
+
+        // v_mul_f16_e64 v0, v1, v2 div:2 (VOP3 opcode 0x135, omod = 3 -> * 0.5).
+        let body = vop3_omod(0x135, 0, 256 + 1, 256 + 2, 0, 3);
+        let dxil = with_native_f16(true, || emit_image_load_cs(&body));
+        let (muls, fpexts, fptruncs, f32_consts, f16_consts) = inspect_f16_ops(&dxil);
+        assert_eq!(fpexts, 2, "expected 2 fpext half->float before f32 mul+omod");
+        assert_eq!(muls, 2, "expected f32 product mul + f32 omod mul");
+        assert_eq!(fptruncs, 1, "expected single final fptrunc float->half after omod");
+        assert!(f32_consts.contains(&0.5f32.to_bits()), "expected f32 0.5 omod constant: {f32_consts:?}");
+        assert!(!f16_consts.contains(&0x3800), "must not apply omod in half: {f16_consts:?}");
+    }
+
+    #[test]
+    fn native_f16_omod_subnormal_boundary_preserves_f32_order() {
+        // Concrete subnormal boundary: 2^-8 (0x1C00) * ((1 + 2^-10) * 2^-8) (0x1C01) with omod = 4.0 (mul:4).
+        // Exact product (1 + 2^-10) * 2^-16 is a half subnormal; scaling by 4.0 in f32 before narrowing
+        // yields normal half (1 + 2^-10) * 2^-14 (0x0401), whereas rounding to half first truncates the
+        // 2^-26 bit and yields 0x0400.
+        let (a_h, b_h) = (0x1C00u16, 0x1C01u16);
+        let f32_then_omod = f32_to_f16_rne_ref(f16_to_f32_ref(a_h) * f16_to_f32_ref(b_h) * 4.0);
+        let half_then_omod = f32_to_f16_rne_ref(f16_to_f32_ref(f32_to_f16_rne_ref(f16_to_f32_ref(a_h) * f16_to_f32_ref(b_h))) * 4.0);
+        assert_eq!(f32_then_omod, 0x0401);
+        assert_eq!(half_then_omod, 0x0400);
+
+        // v_mul_f16_e64 v0, v1, v2 mul:4 (VOP3 opcode 0x135, omod = 2 -> * 4.0).
+        let body = vop3_omod(0x135, 0, 256 + 1, 256 + 2, 0, 2);
+        let dxil = with_native_f16(true, || emit_image_load_cs(&body));
+        let (muls, fpexts, fptruncs, f32_consts, f16_consts) = inspect_f16_ops(&dxil);
+        assert_eq!(fpexts, 2, "expected 2 fpext half->float before f32 mul+omod");
+        assert_eq!(muls, 2, "expected f32 product mul + f32 omod mul");
+        assert_eq!(fptruncs, 1, "expected single final fptrunc float->half after omod");
+        assert!(f32_consts.contains(&4.0f32.to_bits()), "expected f32 4.0 omod constant: {f32_consts:?}");
+        assert!(!f16_consts.contains(&0x4400), "must not apply omod in half: {f16_consts:?}");
+    }
+
+    #[test]
+    fn native_f16_zero_omod_uses_native_half_mul() {
+        // Positive control: v_mul_f16_e64 v0, v1, v2 with omod = 0 lowers directly in native half.
+        let body = vop3_omod(0x135, 0, 256 + 1, 256 + 2, 0, 0);
+        let dxil = with_native_f16(true, || emit_image_load_cs(&body));
+        let (muls, fpexts, fptruncs, _, _) = inspect_f16_ops(&dxil);
+        assert_eq!(fpexts, 0, "omod = 0 should stay in native half without fpext");
+        assert_eq!(fptruncs, 0, "omod = 0 should stay in native half without fptrunc");
+        assert_eq!(muls, 1, "omod = 0 should emit one native half mul");
     }
 
     #[test]
