@@ -4996,11 +4996,24 @@ const SPARE_MOST: u64 = 128 << 20;
 /// Scratch chunks made in the card's memory, and their bytes.
 pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Preserves at least 256 MiB of DXGI VRAM budget headroom before allocating
+/// transient `GPU_UPLOAD` scratch chunks so list scratch traffic falls back to
+/// PC upload memory instead of evicting streamed textures during VRAM spikes
+/// or when the DXGI video-memory budget query is unavailable.
+fn scratch_card_headroom_fits(video_memory: Option<[u64; 4]>, size: u64) -> bool {
+    const HEADROOM: u64 = 256 << 20;
+    video_memory.is_some_and(|[budget, used, ..]| {
+        budget > 0 && used.saturating_add(size) <= budget.saturating_sub(HEADROOM)
+    })
+}
+
 /// A buffer of `size` bytes for scratch memory: in the card's memory
-/// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
+/// ([`SCRATCH_ON_CARD`]) if the host can and DXGI headroom allows, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
-    if let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size) {
+    if scratch_card_headroom_fits(host.video_memory(), size)
+        && let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size)
+    {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
@@ -5281,12 +5294,13 @@ cbuffer Span : register(b0) {
     uint out_at;
     uint compare;
 };
-StructuredBuffer<uint> now : register(t0);
-RWStructuredBuffer<uint> hashes : register(u0);
+StructuredBuffer<uint4> now : register(t0);
+RWStructuredBuffer<uint4> hashes : register(u0);
 RWStructuredBuffer<uint> differs : register(u1);
 groupshared uint4 part[64];
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
+    if (group.x >= pieces) return;
     uint piece = first + group.x;
     uint lo = piece * 65536u;
     lo = lo > skew ? lo - skew : 0u;
@@ -5296,8 +5310,7 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) ^ ((t + 1u) * 0x9E3779B1u);
     [loop]
     for (uint at = lo + t * 16u; at < hi; at += 1024u) {
-        uint w = at / 4u;
-        uint4 v = uint4(now[w], now[w + 1u], now[w + 2u], now[w + 3u]);
+        uint4 v = now[at >> 4u];
         h = (h ^ v) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
         h = h.yzwx ^ (h >> 15);
     }
@@ -5309,27 +5322,23 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     h ^= h >> 16;
     part[t] = h;
     GroupMemoryBarrierWithGroupSync();
-    if (t != 0u || group.x >= pieces) return;
-    uint4 all = uint4(0u, 0u, 0u, 0u);
-    [loop]
-    for (uint i = 0u; i < 64u; i++) {
-        all += part[i];
+    [unroll]
+    for (uint stride = 32u; stride > 1u; stride >>= 1u) {
+        if (t < stride) {
+            part[t] += part[t + stride];
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
-    uint hw = piece * 4u;
+    if (t != 0u) return;
+    uint4 all = part[0] + part[1];
     if (compare != 0u) {
-        uint4 old = uint4(hashes[hw], hashes[hw + 1u], hashes[hw + 2u], hashes[hw + 3u]);
+        uint4 old = hashes[piece];
         differs[(out_at / 4u) + group.x] = any(all != old) ? 1u : 0u;
         if (compare == 2u) {
-            hashes[hw] = all.x;
-            hashes[hw + 1u] = all.y;
-            hashes[hw + 2u] = all.z;
-            hashes[hw + 3u] = all.w;
+            hashes[piece] = all;
         }
     } else {
-        hashes[hw] = all.x;
-        hashes[hw + 1u] = all.y;
-        hashes[hw + 2u] = all.z;
-        hashes[hw + 3u] = all.w;
+        hashes[piece] = all;
     }
 }
 "#;
@@ -5440,10 +5449,10 @@ cbuffer Span : register(b0) {
     uint slots;    // slots of `fetched`
     uint groups;   // groups dispatched
 };
-StructuredBuffer<uint> now : register(t0);
+StructuredBuffer<uint4> now : register(t0);
 RWStructuredBuffer<uint> differs : register(u0);
 RWStructuredBuffer<uint> table : register(u1);
-RWStructuredBuffer<uint> fetched : register(u2);
+RWStructuredBuffer<uint4> fetched : register(u2);
 groupshared uint ticket;
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
@@ -5461,7 +5470,9 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
         }
         GroupMemoryBarrierWithGroupSync();
         uint k = ticket;
-        GroupMemoryBarrierWithGroupSync();
+        if (i + groups < pieces) {
+            GroupMemoryBarrierWithGroupSync();
+        }
         if (k != NONE && (k - landed) < slots) {
             uint piece = first + i;
             uint lo = piece * 65536u;
@@ -5469,15 +5480,10 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
             uint hi = min((piece + 1u) * 65536u - skew, size);
             lo = lo & ~15u;
             hi = (hi + 15u) & ~15u;
-            uint into = (k % slots) * (SLOT / 4u);
+            uint into = (k % slots) * (SLOT >> 4u);
             [loop]
             for (uint at = lo + t * 16u; at < hi; at += 1024u) {
-                uint w = at / 4u;
-                uint d = into + (at - lo) / 4u;
-                fetched[d] = now[w];
-                fetched[d + 1u] = now[w + 1u];
-                fetched[d + 2u] = now[w + 2u];
-                fetched[d + 3u] = now[w + 3u];
+                fetched[into + ((at - lo) >> 4u)] = now[at >> 4u];
             }
         }
     }
@@ -14635,6 +14641,9 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: FastMap<usize, usize>,
+    /// `(shadow_ptr, index)` of the most recently touched entry in `refreshes`,
+    /// avoiding repeated `FastMap` lookups across bursts on the same buffer.
+    last_index: (usize, usize),
 }
 
 /// What a batch has gathered for one copy.
@@ -14680,6 +14689,25 @@ impl Batch {
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize, ask: Ask) {
         let end = address + len;
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if self.last_index.0 == key && key != 0 {
+            let r = &mut self.refreshes[self.last_index.1];
+            if r.from <= address && end <= r.to {
+                #[cfg(feature = "diagnostics")]
+                if crate::askwhy::on() {
+                    r.members.push((address, len, ask));
+                }
+                return;
+            }
+            (r.from, r.to) = (r.from.min(address), r.to.max(end));
+            #[cfg(feature = "diagnostics")]
+            if crate::askwhy::on() {
+                r.members.push((address, len, ask));
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = ask;
+            return;
+        }
         let r = self.entry(shadow);
         (r.from, r.to) = (r.from.min(address), r.to.max(end));
         #[cfg(feature = "diagnostics")]
@@ -14688,6 +14716,10 @@ impl Batch {
         }
         #[cfg(not(feature = "diagnostics"))]
         let _ = ask;
+        if key != 0 {
+            let at = self.index[&key];
+            self.last_index = (key, at);
+        }
     }
 
     /// A range of `shadow`'s copy to bring up to date exactly
@@ -14714,6 +14746,7 @@ impl Batch {
         let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
             return;
         };
+        self.last_index = (0, 0);
         let gathered = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
@@ -14774,6 +14807,7 @@ impl Batch {
     fn flush(&mut self) {
         let _zone = larp_tracy::zone!("flush: refreshes");
         self.index.clear();
+        self.last_index = (0, 0);
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
             crate::vmcalls::Phase::RefreshWide
         } else {
@@ -20717,5 +20751,24 @@ mod refresh_tls_tests {
         tls.note((1, 1), entry_refresh);
         assert!(tls.seen((1, 1), entry_refresh));
         assert!(!tls.seen((2, 1), entry_refresh));
+    }
+}
+
+#[cfg(test)]
+mod scratch_card_headroom_tests {
+    use super::scratch_card_headroom_fits;
+
+    #[test]
+    fn preserves_256_mib_headroom_before_card_mapped_scratch() {
+        const MIB: u64 = 1 << 20;
+        let budget = 8192 * MIB;
+
+        // Fits with >= 256 MiB remaining.
+        assert!(scratch_card_headroom_fits(Some([budget, 7900 * MIB, 0, 0]), 36 * MIB));
+        // Would leave < 256 MiB remaining -> fall back to PC upload memory.
+        assert!(!scratch_card_headroom_fits(Some([budget, 7901 * MIB, 0, 0]), 36 * MIB));
+        // Unavailable or zero DXGI budget fails closed to PC upload memory.
+        assert!(!scratch_card_headroom_fits(None, 36 * MIB));
+        assert!(!scratch_card_headroom_fits(Some([0, 0, 0, 0]), 36 * MIB));
     }
 }

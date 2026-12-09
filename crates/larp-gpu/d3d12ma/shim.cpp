@@ -35,9 +35,27 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <new>
 #include <unordered_map>
+
+// Best-fit texture heap packing (`STRATEGY_MIN_MEMORY`): enabled automatically
+// on small-block (`<= 16 MiB`, <10 GB VRAM) cards to reduce stranded free VRAM
+// inside texture heaps and cut `mips::compact` relocations; overridable via
+// `LARP_TEXHEAP_FIT=0` or `LARP_TEXHEAP_FIT=1`.
+static D3D12MA::ALLOCATION_FLAGS texheap_fit(UINT64 block) {
+    static const int env_choice = [] {
+        const char* v = std::getenv("LARP_TEXHEAP_FIT");
+        if (!v) return -1;
+        if (std::strcmp(v, "1") == 0) return 1;
+        if (std::strcmp(v, "0") == 0) return 0;
+        return -1;
+    }();
+    const bool min_mem = (env_choice == 1) || (env_choice == -1 && block <= (16ULL << 20));
+    return min_mem ? D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY : D3D12MA::ALLOCATION_FLAG_NONE;
+}
 #include <vector>
 
 // For the tests (`texheap`): the next this many growths of the heaps' counts throw as an
@@ -268,12 +286,13 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         *how = 2;
     } else {
         pool = on_small ? 2 : target;
+        const D3D12MA::ALLOCATION_FLAGS fit = texheap_fit(heaps->block);
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[pool];
-        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        in.Flags = fit | (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
         hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
         if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+            in.Flags = fit;
             hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
             *how = 1;
         }
