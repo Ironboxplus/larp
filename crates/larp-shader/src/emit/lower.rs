@@ -2717,9 +2717,9 @@ pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
     if is_nvidia { raw_bits & 0b111 } else { 0 }
 }
 
-/// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
-/// bit 2: med3 clamp). Enabled by default (`0b111`) on NVIDIA; override via
-/// `LARP_HOST_FLOAT=0` (off) or bitmask `1..7`.
+/// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin + native f16 max/min,
+/// bit 1: legacy_mul + native f16 FMA/transcendentals, bit 2: med3 clamp/native f16).
+/// Enabled by default (`0b111`) on NVIDIA; override via `LARP_HOST_FLOAT=0` (off) or `1..7`.
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
@@ -6136,6 +6136,17 @@ impl<'a> Lower<'a> {
         self.s.m.cmp(c, pred::IUGT, abs, inf)
     }
 
+    /// Whether a native `half` value is NaN, tested in `i32` bits (no `i16` ALU)
+    /// so NVIDIA fast-math cannot fold `fcmp uno` away.
+    fn is_nan_f16(&mut self, h: V) -> V {
+        let c = self.cur;
+        let bits = self.half_to_i32(h);
+        let mask = self.s.m.i32(0x7FFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mask);
+        let inf = self.s.m.i32(0x7C00);
+        self.s.m.cmp(c, pred::IUGT, abs, inf)
+    }
+
     /// The median of three. With a NaN among them the hardware gives the
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
@@ -6163,9 +6174,6 @@ impl<'a> Lower<'a> {
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
         let median = self.binary(35, lo, t);
-        if host_float_bits() & 4 != 0 {
-            return median;
-        }
         let least = self.binary(36, lo, third);
         let nan_a = self.is_nan_f32(a);
         let nan_b = self.is_nan_f32(b);
@@ -12878,6 +12886,53 @@ impl<'a> Lower<'a> {
             return half_result(self, r);
         }
         if native_f16 && host_float_bits() & 4 != 0 && name == "v_med3_f16" {
+            // Inspect raw constant operands for the 2-constant clamp fast-path
+            // (`FMin(FMax(v, lo), hi)` with `lo <= hi` is NaN-exact: NaN -> `lo`).
+            let const_f16_bits = |k: usize| -> Option<u16> {
+                if v.sdwa.is_some() || v.dpp.is_some() || self.src0.is_some() {
+                    return None;
+                }
+                let high = v.opsel >> k & 1 != 0;
+                let mut bits = match *v.src.get(k)? {
+                    Operand::Const(128) => 0x0000u16,
+                    Operand::Const(c @ 240..=248) => {
+                        if high { 0 } else { inline_f16(c) as u16 }
+                    }
+                    Operand::Literal(l) => {
+                        if high { (l >> 16) as u16 } else { l as u16 }
+                    }
+                    _ => return None,
+                };
+                if v.abs >> k & 1 != 0 {
+                    bits &= 0x7FFF;
+                }
+                if v.neg >> k & 1 != 0 {
+                    bits ^= 0x8000;
+                }
+                ((bits & 0x7FFF) <= 0x7C00).then_some(bits)
+            };
+            let order_key = |b: u16| -> i32 {
+                let mag = (b & 0x7FFF) as i32;
+                if b & 0x8000 != 0 { -mag - 1 } else { mag }
+            };
+            let ks = [const_f16_bits(0), const_f16_bits(1), const_f16_bits(2)];
+            let ordered = match ks {
+                [None, Some(x), Some(y)] => Some((0usize, x, y)),
+                [Some(x), None, Some(y)] => Some((1usize, x, y)),
+                [Some(x), Some(y), None] => Some((2usize, x, y)),
+                _ => None,
+            };
+            if let Some((var_k, x, y)) = ordered {
+                let var = self.half_f16_src(inst, var_k)?;
+                let (lo_b, hi_b) = if order_key(x) <= order_key(y) { (x, y) } else { (y, x) };
+                let lo_h = self.s.m.f16(lo_b);
+                let hi_h = self.s.m.f16(hi_b);
+                let raised = self.binary_f16(35, var, lo_h);
+                let r = self.binary_f16(36, raised, hi_h);
+                return half_result(self, r);
+            }
+            // Dynamic 3-operand `v_med3_f16`: preserve exact RDNA2 NaN-to-min
+            // semantics while staying entirely in native SM 6.2 `half`.
             let (a, b, acc) = (
                 self.half_f16_src(inst, 0)?,
                 self.half_f16_src(inst, 1)?,
@@ -12886,7 +12941,14 @@ impl<'a> Lower<'a> {
             let lo = self.binary_f16(36, a, b);
             let hi = self.binary_f16(35, a, b);
             let t = self.binary_f16(36, hi, acc);
-            let r = self.binary_f16(35, lo, t);
+            let median = self.binary_f16(35, lo, t);
+            let least = self.binary_f16(36, lo, acc);
+            let nan_a = self.is_nan_f16(a);
+            let nan_b = self.is_nan_f16(b);
+            let nan_c = self.is_nan_f16(acc);
+            let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
+            let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_c);
+            let r = self.s.m.select(c, nan, least, median);
             return half_result(self, r);
         }
         if native_f16
@@ -12921,9 +12983,9 @@ impl<'a> Lower<'a> {
             };
             return float_result(self, r);
         }
-        // Keep `v_fma_f16`, `v_fmac_f16`, `v_mad_f16`, and `v_mac_f16` on the
-        // two-rounding f32 path: DXIL `FMad.f16` executes with single rounding
-        // on hardware and is not bit-exact with the existing f32 lowering.
+        // Fallback when `native_f16` or `host_float_bits & 2` is off: keep
+        // `v_fma_f16`, `v_fmac_f16`, `v_mad_f16`, and `v_mac_f16` on the
+        // two-rounding f32 path for bit-exact parity with `LARP_HOST_FLOAT=0`.
         if float3.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
@@ -17941,9 +18003,19 @@ mod int_image_load_tests {
 
     #[test]
     fn native_f16_keeps_fma_mad_mac_on_f32_path() {
-        // v_fma_f16 v0, v1, v2, v3 (VOP3 0x34b), v_fmac_f16 v0, v1, v2 (VOP2 0x36),
-        // and v_pk_fma_f16 v0, v1, v2, v3 (VOP3P 0x00e) must stay on the f32
-        // two-rounding path (dx.op.tertiary.f32) and never emit dx.op.tertiary.f16.
+        struct HostFloatGuard(Option<u32>, Option<bool>);
+        impl Drop for HostFloatGuard {
+            fn drop(&mut self) {
+                super::TEST_HOST_FLOAT_BITS.set(self.0);
+                super::TEST_HOST_NVIDIA.set(self.1);
+            }
+        }
+        let _guard = HostFloatGuard(
+            super::TEST_HOST_FLOAT_BITS.replace(Some(0)),
+            super::TEST_HOST_NVIDIA.replace(Some(false)),
+        );
+        // With host_float_bits == 0, v_fma_f16, v_fmac_f16, and v_pk_fma_f16 must
+        // stay on the f32 two-rounding path (dx.op.tertiary.f32), never tertiary.f16.
         let scalar_fma = vop3_omod(0x34b, 0, 256 + 1, 256 + 2, 256 + 3, 0);
         let dxil_fma = with_native_f16(true, || emit_image_load_cs(&scalar_fma));
         let names_fma = dxil_names(&dxil_fma);
@@ -17972,8 +18044,17 @@ mod int_image_load_tests {
 
     #[test]
     fn native_f16_lowers_fma_pk_fma_med3_and_transcendentals_under_host_float() {
-        let prev_fb = super::TEST_HOST_FLOAT_BITS.replace(Some(0b111));
-        let prev_nv = super::TEST_HOST_NVIDIA.replace(Some(true));
+        struct HostFloatGuard(Option<u32>, Option<bool>);
+        impl Drop for HostFloatGuard {
+            fn drop(&mut self) {
+                super::TEST_HOST_FLOAT_BITS.set(self.0);
+                super::TEST_HOST_NVIDIA.set(self.1);
+            }
+        }
+        let _guard = HostFloatGuard(
+            super::TEST_HOST_FLOAT_BITS.replace(Some(0b111)),
+            super::TEST_HOST_NVIDIA.replace(Some(true)),
+        );
 
         let scalar_fma = vop3_omod(0x34b, 0, 256 + 1, 256 + 2, 256 + 3, 0);
         let dxil_fma = with_native_f16(true, || emit_image_load_cs(&scalar_fma));
@@ -17982,20 +18063,21 @@ mod int_image_load_tests {
         let dxil_pk_fma = with_native_f16(true, || emit_image_load_cs(&pk_fma));
         let pk_max = vop3p(0x012, 0, 256 + 1, 256 + 2, 0);
         let dxil_pk_max = with_native_f16(true, || emit_image_load_cs(&pk_max));
-        let med3_f16 = vop3_omod(0x357, 0, 256 + 1, 256 + 2, 256 + 3, 0);
-        let dxil_med3 = with_native_f16(true, || emit_image_load_cs(&med3_f16));
+        // Dynamic v_med3_f16 (keeps NaN-to-min guard in native half) and 2-const clamp (242=1.0h, 128=0.0h).
+        let med3_dyn = vop3_omod(0x357, 0, 256 + 1, 256 + 2, 256 + 3, 0);
+        let dxil_med3_dyn = with_native_f16(true, || emit_image_load_cs(&med3_dyn));
+        let med3_clamp = vop3_omod(0x357, 0, 256 + 1, 242, 128, 0);
+        let dxil_med3_clamp = with_native_f16(true, || emit_image_load_cs(&med3_clamp));
         let dxil_sqrt = with_native_f16(true, || emit_image_load_cs(&[vop1(0x055, 0, 256 + 1)]));
         let dxil_rcp = with_native_f16(true, || emit_image_load_cs(&[vop1(0x054, 0, 256 + 1)]));
-
-        super::TEST_HOST_FLOAT_BITS.set(prev_fb);
-        super::TEST_HOST_NVIDIA.set(prev_nv);
 
         for (label, dxil, want) in [
             ("v_fma_f16", &dxil_fma, "dx.op.tertiary.f16"),
             ("v_fmac_f16", &dxil_fmac, "dx.op.tertiary.f16"),
             ("v_pk_fma_f16", &dxil_pk_fma, "dx.op.tertiary.f16"),
             ("v_pk_max_f16", &dxil_pk_max, "dx.op.binary.f16"),
-            ("v_med3_f16", &dxil_med3, "dx.op.binary.f16"),
+            ("v_med3_f16(dyn)", &dxil_med3_dyn, "dx.op.binary.f16"),
+            ("v_med3_f16(clamp)", &dxil_med3_clamp, "dx.op.binary.f16"),
             ("v_sqrt_f16", &dxil_sqrt, "dx.op.unary.f16"),
         ] {
             let names = dxil_names(dxil);
@@ -18003,6 +18085,10 @@ mod int_image_load_tests {
             assert!(names.iter().any(|n| n == want), "{label}: expected {want} in {names:?}");
             assert_eq!((fpexts, fptruncs), (0, 0), "{label}: must stay in native half");
         }
+        assert!(
+            dxil_calls(&dxil_med3_clamp) < dxil_calls(&dxil_med3_dyn),
+            "2-const v_med3_f16 clamp should emit fewer binary.f16 calls than dynamic med3"
+        );
         let (_, fpexts_rcp, fptruncs_rcp, _, _) = inspect_f16_ops(&dxil_rcp);
         assert_eq!((fpexts_rcp, fptruncs_rcp), (0, 0), "v_rcp_f16 must stay in native half");
     }

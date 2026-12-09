@@ -3337,6 +3337,29 @@ impl Module {
                 self.max_u32_bound(args[1], depth - 1)
                     .min(self.max_u32_bound(args[2], depth - 1))
             }
+            Op::Call(f, args)
+                if args.len() == 4
+                    && self.funcs[*f as usize].name == "dx.op.tertiary.i32"
+                    && self.int_k(args[0]) == Some((32, 52)) =>
+            {
+                match self.int_k(args[1]) {
+                    Some((_, width)) => {
+                        let width = (width as u32) & 31;
+                        if width == 0 {
+                            0
+                        } else {
+                            let w_mask = (1u32 << width) - 1;
+                            match self.int_k(args[2]) {
+                                Some((_, o)) => (self.max_u32_bound(args[3], depth - 1)
+                                    >> ((o as u32) & 31))
+                                    .min(w_mask),
+                                None => w_mask,
+                            }
+                        }
+                    }
+                    None => u32::MAX,
+                }
+            }
             _ => u32::MAX,
         }
     }
@@ -3404,6 +3427,11 @@ impl Module {
                         .first()
                         .and_then(|&op| self.int_k(op))
                         .is_some_and(|(_, op)| matches!(op, 37..=40)),
+                    // `Ibfe` (51), `Ubfe` (52): total, non-trapping 5-bit-masked extracts.
+                    "tertiary.i32" => args
+                        .first()
+                        .and_then(|&op| self.int_k(op))
+                        .is_some_and(|(_, op)| matches!(op, 51 | 52)),
                     _ => false,
                 }
             }
@@ -11699,11 +11727,14 @@ mod tests {
 
     #[test]
     fn trunc_and_mask_collapse_write_half_chains() {
-        let mut m = Module::new();
+        let mut m = Module::default();
         let i32t = m.int(32);
         let i16t = m.int(16);
         let f16t = m.half();
         let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
         let src_ty = m.func_ty(i32t, vec![]);
         m.ptr(src_ty);
         let src_f = m.function("test.src.i32", src_ty, Some(Attr::ReadOnly), false);
@@ -11748,11 +11779,15 @@ mod tests {
 
     #[test]
     fn coalesce_merges_contiguous_raw_stores_and_respects_intervening_store() {
-        let mut m = Module::new();
+        let mut m = Module::default();
         let i32t = m.int(32);
         let i8t = m.int(8);
         let void = m.void();
-        let h_ty = m.struct_ty("dx.types.Handle", vec![m.ptr(i8t)]);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let ptr_i8 = m.ptr(i8t);
+        let h_ty = m.named_struct("dx.types.Handle", vec![ptr_i8]);
         let st_ty = m.func_ty(void, vec![i32t, h_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
         m.ptr(st_ty);
         let st_i32 = m.function("dx.op.rawBufferStore.i32", st_ty, Some(Attr::NoUnwind), false);
@@ -11784,11 +11819,14 @@ mod tests {
         let masks: Vec<u8> = m.blocks[b]
             .body
             .iter()
-            .filter_map(|&id| match &m.insts[id as usize].op {
-                Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.rawBufferStore.i32" => {
+            .filter_map(|&id| {
+                if let Op::Call(f, ref args) = m.insts[id as usize].op
+                    && m.funcs[f as usize].name == "dx.op.rawBufferStore.i32"
+                {
                     Some(m.int_k(args[8]).unwrap().1 as u8)
+                } else {
+                    None
                 }
-                _ => None,
             })
             .collect();
         assert_eq!(masks, vec![15, 1, 1, 1], "4 contiguous stores merge; intervening alias store blocks merge");
@@ -11796,9 +11834,12 @@ mod tests {
 
     #[test]
     fn fold_and_bound_for_ubfe_and_ibfe() {
-        let mut m = Module::new();
+        let mut m = Module::default();
         let i32t = m.int(32);
         let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
         let tert_ty = m.func_ty(i32t, vec![i32t, i32t, i32t, i32t]);
         m.ptr(tert_ty);
         let tert = m.function("dx.op.tertiary.i32", tert_ty, Some(Attr::ReadNone), false);
@@ -11821,9 +11862,13 @@ mod tests {
         let r1 = m.call(b, tert, vec![op_i, w8, w0, sample]);
         // 3. Ibfe(width=16, off=24, 0x8000_0000) (off+w > 32) == 0xFFFF_FF80.
         let r2 = m.call(b, tert, vec![op_i, w16, o24, neg_hi]);
-        // 4. Ubfe(width=4, off=4, dyn) has upper bound 15, so `& 15` is folded away.
+        // 4. Ubfe(width=4, off=4, dyn) has upper bound 15 in both u32_upper_bound and max_u32_bound,
+        //    is hoistable for HOIST, and `& 15` folds away.
         let u4 = m.call(b, tert, vec![op_u, w4, o4, dyn_v]);
         let r3 = m.bin(b, Bin::And, u4, k15);
+        let V::Inst(u4_id) = u4 else { panic!("expected inst") };
+        assert_eq!(m.max_u32_bound(u4, 4), 15);
+        assert!(m.hoistable_index(u4_id));
         let V::Inst(sink_id) = m.call(b, sink, vec![r0, r1, r2, r3]) else {
             panic!("expected sink inst");
         };
