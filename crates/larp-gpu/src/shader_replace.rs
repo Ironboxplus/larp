@@ -972,6 +972,49 @@ fn nvidia_shadow_policy(
     NvidiaShadowPolicy::UseO3
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum B8f3f797ReplacePolicy {
+    Use,
+    SkipUnverifiedHost,
+    SkipByOverride,
+}
+
+/// Selects whether the `b8f3f7979d6bbc50` compute replacement is applied.
+/// - Default policy gates this replacement to discrete NVIDIA Wave32 hosts
+///   (`is_discrete_nvidia && host_uses_wave32`, including native Windows and
+///   Linux/Proton) so AMD Wave64, Intel, and other wave-size implementations
+///   fall back to the translator until hardware runtime checks pass. Note that
+///   runtime validation evidence so far is Linux (Proton / vkd3d-proton) on
+///   RTX 5090 only; native Windows and non-Blackwell NVIDIA GPUs have not yet
+///   been runtime-tested.
+/// - `LARP_B8F3F797_REPLACE`: `1`/`on`/`force`/`true` opts in on any host (for
+///   hardware validation on AMD Wave64 or other wave sizes);
+///   `0`/`off`/`skip`/`false` disables the replacement everywhere and falls back
+///   to the translator (not the previous `main` replacement).
+/// - Temporary gate: remove the host check and env override once hardware validation
+///   passes on AMD Wave64 and at least one additional wave-size implementation.
+fn b8f3f797_replace_policy(
+    hash: &str,
+    stage: &str,
+    env_override: Option<&str>,
+    is_discrete_nvidia: bool,
+    host_uses_wave32: bool,
+) -> B8f3f797ReplacePolicy {
+    if stage != "compute" || hash != "b8f3f7979d6bbc50" {
+        return B8f3f797ReplacePolicy::Use;
+    }
+    match env_override.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "force" | "true") => return B8f3f797ReplacePolicy::Use,
+        Some("0" | "off" | "skip" | "false") => return B8f3f797ReplacePolicy::SkipByOverride,
+        _ => {}
+    }
+    if is_discrete_nvidia && host_uses_wave32 {
+        B8f3f797ReplacePolicy::Use
+    } else {
+        B8f3f797ReplacePolicy::SkipUnverifiedHost
+    }
+}
+
 /// Reads NVIDIA driver/Blackwell metadata only if the host D3D12 device is
 /// already initialized. Offline `larp translate` runs without a host device and
 /// must not lazily initialize D3D12 here, because host creation mutates the
@@ -1037,6 +1080,27 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                     );
                 }
                 o3_variant?
+            }
+        }
+    } else if stage == "compute" && hash == "b8f3f7979d6bbc50" {
+        let env_b8 = std::env::var("LARP_B8F3F797_REPLACE").ok();
+        let discrete_nv =
+            crate::host::initialized(crate::host::host_cell()).is_some_and(|h| h.is_discrete_nvidia());
+        let wave32 = larp_shader::emit::host_uses_wave32();
+        match b8f3f797_replace_policy(hash, stage, env_b8.as_deref(), discrete_nv, wave32) {
+            B8f3f797ReplacePolicy::Use => o3_variant?,
+            B8f3f797ReplacePolicy::SkipByOverride => {
+                tracing::info!(hash, "shader replacement skipped (LARP_B8F3F797_REPLACE=0)");
+                return None;
+            }
+            B8f3f797ReplacePolicy::SkipUnverifiedHost => {
+                tracing::info!(
+                    hash,
+                    discrete_nv,
+                    wave32,
+                    "shader replacement skipped on unverified host wave/vendor (set LARP_B8F3F797_REPLACE=1 to opt in for validation)"
+                );
+                return None;
             }
         }
     } else {
@@ -1279,7 +1343,7 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+    use super::{B8f3f797ReplacePolicy, NvidiaShadowPolicy, b8f3f797_replace_policy, nvidia_shadow_policy};
 
     #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
@@ -1406,6 +1470,31 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+    }
+
+    #[test]
+    fn b8f3f797_replace_policy_gates_to_verified_wave32_nvidia_by_default() {
+        const H: &str = "b8f3f7979d6bbc50";
+        // Default: enabled only on verified Wave32 discrete NVIDIA hosts.
+        assert_eq!(b8f3f797_replace_policy(H, "compute", None, true, true), B8f3f797ReplacePolicy::Use);
+        assert_eq!(b8f3f797_replace_policy(H, "compute", None, false, false), B8f3f797ReplacePolicy::SkipUnverifiedHost);
+        assert_eq!(b8f3f797_replace_policy(H, "compute", None, false, true), B8f3f797ReplacePolicy::SkipUnverifiedHost);
+        assert_eq!(b8f3f797_replace_policy(H, "compute", None, true, false), B8f3f797ReplacePolicy::SkipUnverifiedHost);
+
+        // Explicit opt-in for AMD Wave64 / other wave-size validation runs.
+        for on in ["1", "on", "ON", "force", " true ", " 1 "] {
+            assert_eq!(b8f3f797_replace_policy(H, "compute", Some(on), false, false), B8f3f797ReplacePolicy::Use);
+            assert_eq!(b8f3f797_replace_policy(H, "compute", Some(on), false, true), B8f3f797ReplacePolicy::Use);
+        }
+
+        // Explicit opt-out on verified NVIDIA Wave32 hosts (for A/B testing).
+        for off in ["0", "off", "OFF", "skip", " false ", " 0 "] {
+            assert_eq!(b8f3f797_replace_policy(H, "compute", Some(off), true, true), B8f3f797ReplacePolicy::SkipByOverride);
+        }
+
+        // Non-matching shaders and stages are unaffected.
+        assert_eq!(b8f3f797_replace_policy("07c93bfb77fecebb", "compute", None, false, false), B8f3f797ReplacePolicy::Use);
+        assert_eq!(b8f3f797_replace_policy(H, "pixel", None, false, false), B8f3f797ReplacePolicy::Use);
     }
 
     #[test]
