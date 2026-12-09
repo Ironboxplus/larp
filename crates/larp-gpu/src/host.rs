@@ -4906,6 +4906,34 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
+const SCRATCH_MIDDLE: u64 = 1 << 20;
+
+/// A list can grow through one intermediate chunk before taking full-sized
+/// chunks. The caller handles requests larger than SCRATCH_CHUNK separately.
+fn scratch_chunk_size(previous: Option<u64>, len: u64) -> u64 {
+    if previous.is_none() && len <= SCRATCH_FIRST {
+        SCRATCH_FIRST
+    } else if previous.unwrap_or(0) < SCRATCH_MIDDLE && len <= SCRATCH_MIDDLE {
+        SCRATCH_MIDDLE
+    } else {
+        SCRATCH_CHUNK
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scratch_chunks_grow_without_undersizing_a_request() {
+    assert_eq!(scratch_chunk_size(None, SCRATCH_FIRST), SCRATCH_FIRST);
+    assert_eq!(scratch_chunk_size(None, SCRATCH_FIRST + 256), SCRATCH_MIDDLE);
+    assert_eq!(
+        scratch_chunk_size(Some(SCRATCH_FIRST), SCRATCH_MIDDLE),
+        SCRATCH_MIDDLE,
+    );
+    assert_eq!(scratch_chunk_size(Some(SCRATCH_MIDDLE), 256), SCRATCH_CHUNK);
+    assert_eq!(scratch_chunk_size(None, SCRATCH_MIDDLE + 256), SCRATCH_CHUNK);
+    assert_eq!(scratch_chunk_size(Some(SCRATCH_CHUNK), 256), SCRATCH_CHUNK);
+}
+
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
 
@@ -13924,11 +13952,7 @@ impl HostList {
             (s.current, s.used) = (s.current + 1, 0);
         }
         if s.current == s.chunks.len() {
-            let size = if s.chunks.is_empty() && len <= SCRATCH_FIRST {
-                SCRATCH_FIRST
-            } else {
-                SCRATCH_CHUNK
-            };
+            let size = scratch_chunk_size(s.chunks.last().map(|(_, size)| *size), len);
             let chunk = take_chunk(host, size)?;
             s.chunks.push((chunk, size));
             s.used = 0;
