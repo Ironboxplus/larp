@@ -5381,6 +5381,9 @@ impl State {
                         continue;
                     };
                     if !heap.samplers() {
+                        if !self.past_host(u, compute) {
+                            self.table_entry(list, u, compute);
+                        }
                         continue;
                     }
                     let Some(host) = heap.host() else {
@@ -5397,7 +5400,6 @@ impl State {
                 host.mirror_sampler_fast(index, handle);
             }
         }
-        let _ = list;
     }
 
     /// The view tables the stage of `t` reads, as lists of host view slots

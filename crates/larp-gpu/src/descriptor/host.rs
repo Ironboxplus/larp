@@ -1826,7 +1826,10 @@ impl HostHeap {
                         });
                     }
                 }
-                self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
+                if self.sampler {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                }
                 self.null_kind[index as usize].store(
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
                     std::sync::atomic::Ordering::Relaxed,
@@ -1928,10 +1931,14 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
-            // For sampler heaps, publish `made` with Release AFTER `make()` writes
-            // the host descriptor so lock-free readers (`mirror_sampler_fast`) with
-            // Acquire observe a fully written descriptor slot.
-            if !self.sampler {
+            // For sampler heaps, invalidate `made` to 0 BEFORE writing the host
+            // descriptor (with a fence so concurrent lock-free `mirror_sampler_fast`
+            // readers cannot observe the old key during an in-place overwrite or
+            // remake), then publish the new `key` with Release AFTER `make()`.
+            if self.sampler {
+                self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            } else {
                 self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
             }
             #[cfg(feature = "diagnostics")]

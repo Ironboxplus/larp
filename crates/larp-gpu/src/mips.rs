@@ -2129,10 +2129,10 @@ fn still_movable(m: &mut Mips, g: &Group) -> bool {
 }
 
 /// A record showing `hosted` can have it moved: no change open, its first
-/// drain's copy behind every list, a loaded handle's upload gone and no
-/// object of the layer's holding the texture.
+/// drain's copy behind every list, and not a loaded handle (which `level_image`
+/// may read back on the CPU before the compaction copy runs on the GPU).
 fn movable(r: &Record, hosted: &Hosted) -> bool {
-    r.changes.is_empty() && hosted.settled() && r.loaded.as_ref().is_none_or(|l| l.objects == 0 && l.unsent.is_none() && l.sent)
+    r.changes.is_empty() && hosted.settled() && r.loaded.is_none()
 }
 
 /// Every user of `g`'s texture is one of its handles: no open change took it.
