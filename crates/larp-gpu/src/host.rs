@@ -12158,6 +12158,9 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
+        // Flush any dirty blocks marked on the lock-free direct heap feeder
+        // before this submission's command lists execute on the GPU.
+        crate::heapfeed::feeder_flush();
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);

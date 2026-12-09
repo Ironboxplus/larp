@@ -209,7 +209,7 @@ struct Heap {
 /// The fed heap's card buffer mapped for the CPU (write-combined card
 /// memory: `GPU_UPLOAD`, or NVAPI's CPU-visible video memory), mapped for
 /// the run. Written by an announcement holding the stripe locks of its
-/// range ([`STRIPE_LOCKS`]), or by the first fill under the feed's lock;
+/// range ([`feeder`]), or by the first fill under the feed's lock;
 /// never read.
 ///
 /// The way a console engine feeds the GPU what the CPU writes each frame:
@@ -391,12 +391,20 @@ fn early_due(queued: u64) -> bool {
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
 /// memory that faulted and went through the kernel; microseconds the
-/// feed's lock was held by announcements.
-static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * EVENTS + 6];
+/// feed's lock was held by announcements; and with the direct feeder thread,
+/// nanoseconds spent marking on announcing threads, blocks written and their
+/// bytes, feeder busy nanoseconds, host flushes (total and with backlog),
+/// and flush wait nanoseconds.
+static COUNTS: [AtomicU64; 2 * EVENTS + 13] = [const { AtomicU64::new(0) }; 2 * EVENTS + 13];
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
 const HELD_US: usize = 2 * EVENTS + 5;
+const DIRECT_NS: usize = 2 * EVENTS + 6;
+const WRITTEN: usize = 2 * EVENTS + 7;
+const FEEDER_NS: usize = 2 * EVENTS + 9;
+const FLUSHES: usize = 2 * EVENTS + 10;
+const FLUSH_NS: usize = 2 * EVENTS + 12;
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
@@ -584,6 +592,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>, direct: Option<Direct>) -> bool {
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         if let Some(direct) = direct {
+            *CARDS_OWN.write().unwrap_or_else(|e| e.into_inner()) = feed.cards_own.clone();
+            feeder::start(start, end, direct.0 as usize);
             let _ = DIRECT.set(direct);
         }
         RANGE[0].store(start as u64, Ordering::Release);
@@ -849,90 +859,44 @@ pub fn written(address: usize, len: usize, event: Event) {
 /// maps ([`Direct`]).
 static DIRECT: OnceLock<Direct> = OnceLock::new();
 
-/// The heap's title range in stripes of `1 << STRIPE_SHIFT` bytes, each
-/// taken by the stripe lock its number modulo [`STRIPES`] names.
-const STRIPE_SHIFT: u32 = 12;
-const STRIPES: usize = 256;
+/// [`Feed::cards_own`] for the direct feeder, which takes no lock of the
+/// feed's ([`cards_own`] sets both). The feeder holds a read lock across its
+/// cut, writes, and store fence so a flip waits until any in-flight write
+/// completes.
+static CARDS_OWN: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
 
-/// The stripe locks: an announcement written straight into the mapped card
-/// buffer ([`written_direct`]) writes each stripe's piece of its range
-/// holding that stripe's lock, which it takes in place of the feed's. Each
-/// piece reads its bytes from title memory and writes them with the lock
-/// held, so of two announcements of the same bytes the one that writes
-/// them last read them last, as under the feed's lock; those of other bytes
-/// write at once. The title's jobs announce some 4000 ranges a frame from
-/// many threads: under the feed's lock they waited for it 22 ms a frame,
-/// threads added up; with the stripes 1.6 ms. [`cards_own`] takes them all,
-/// in rising order, before the feed's lock.
-static STRIPE_LOCKS: [Mutex<()>; STRIPES] = [const { Mutex::new(()) }; STRIPES];
+mod feeder;
 
-/// The card's own ranges as [`written_direct`] reads them (the feed's
-/// `cards_own`, [`cards_own`]): written with every stripe lock held, read
-/// with one held, so the title's threads do not take the feed's lock for
-/// them.
-struct DirectOwn(std::cell::UnsafeCell<Vec<(usize, usize)>>);
-
-// SAFETY: written only with every stripe lock held, read only with one held.
-unsafe impl Sync for DirectOwn {}
-
-static DIRECT_OWN: DirectOwn = DirectOwn(std::cell::UnsafeCell::new(Vec::new()));
-
-/// `[from, to)` cut at the stripes' bounds, in order: each piece's stripe
-/// lock (its index in [`STRIPE_LOCKS`]) and the piece.
-fn stripe_spans(from: usize, to: usize) -> impl Iterator<Item = (usize, usize, usize)> {
-    let mut at = from;
-    std::iter::from_fn(move || {
-        if at >= to {
-            return None;
-        }
-        let stripe = at >> STRIPE_SHIFT;
-        let till = ((stripe + 1) << STRIPE_SHIFT).min(to);
-        let span = (stripe % STRIPES, at, till);
-        at = till;
-        Some(span)
-    })
-}
-
-/// Every stripe lock, taken in rising order.
-fn lock_stripes() -> Vec<std::sync::MutexGuard<'static, ()>> {
-    STRIPE_LOCKS.iter().map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner())).collect()
+/// Ahead of a host submission's lists: back once every block marked in the
+/// direct feeder is written to the mapped card buffer and fenced.
+pub(crate) fn feeder_flush() {
+    if let Some(f) = feeder::get() {
+        f.flush();
+    }
 }
 
 /// [`written`] where the card buffer is mapped ([`DIRECT`]) and the check
-/// is off: stripe by stripe, the piece's parts outside the card's own
-/// ranges ([`DIRECT_OWN`]) written with its stripe's lock held. False where
-/// it does not apply.
+/// is off: lock-free dirty-block mark for the dedicated `larp-heapfeeder`
+/// thread (flushed ahead of each host submission by [`feeder_flush`]).
 fn written_direct(address: usize, end: usize, event: Event) -> bool {
-    let Some(&base) = DIRECT.get() else { return false };
+    if DIRECT.get().is_none() {
+        return false;
+    }
     #[cfg(feature = "diagnostics")]
     if check_on() {
         return false;
     }
+    let Some(f) = feeder::get() else { return false };
     let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     let (from, to) = (address.max(start), end.min(stop));
     if from >= to {
         return true;
     }
-    let held = std::time::Instant::now();
-    let mut kept = 0;
-    for (stripe, at, till) in stripe_spans(from, to) {
-        let lock = STRIPE_LOCKS[stripe].lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: a stripe lock is held ([`DirectOwn`]).
-        let pieces = outside(at, till, unsafe { &*DIRECT_OWN.0.get() });
-        for (a, b) in pieces {
-            write_direct(base, start, a, b);
-            kept += b - a;
-        }
-        drop(lock);
-    }
+    let began = std::time::Instant::now();
+    f.mark(from, to);
     count(2 * event as usize, 1);
-    count(2 * event as usize + 1, kept as u64);
-    DIRECT_BYTES.fetch_add(kept as u64, Ordering::Relaxed);
-    if kept < to - from {
-        count(REFUSED, 1);
-        count(REFUSED + 1, (to - from - kept) as u64);
-    }
-    count(HELD_US, held.elapsed().as_micros() as u64);
+    count(2 * event as usize + 1, (to - from) as u64);
+    count(DIRECT_NS, began.elapsed().as_nanos() as u64);
     true
 }
 
@@ -963,13 +927,12 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    // (Every stripe first: no announcement is writing while the ranges
-    // change, [`written_direct`].)
-    let stripes = lock_stripes();
-    // SAFETY: every stripe lock is held ([`DirectOwn`]).
-    unsafe { *DIRECT_OWN.0.get() = joined.clone() };
+    // Hold `CARDS_OWN` for writing so any feeder partition finishes its cut
+    // and writes before the new card-owned ranges take effect.
+    let mut own_guard = CARDS_OWN.write().unwrap_or_else(|e| e.into_inner());
+    *own_guard = joined.clone();
     feed().cards_own = joined;
-    drop(stripes);
+    drop(own_guard);
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -1860,11 +1823,30 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; 2 * EVENTS + 13] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;
     }
     let n = |v: u64| v as f64 / frames;
+    if DIRECT.get().is_some() {
+        let pieces: u64 = (0..EVENTS).map(|e| c[2 * e]).sum();
+        let bytes: u64 = (0..EVENTS).map(|e| c[2 * e + 1]).sum();
+        if crate::cardzones::times() {
+            tracing::info!(
+                "the fed graphics heap written straight (feeder), per frame: {:.1} announcements ({:.2} MB) marked \
+                 in {:.0} microseconds on announcing threads; {:.2} MB written by feeder, busy {:.0} microseconds; \
+                 {:.1} host submissions, {:.1} with blocks still to write, waiting {:.0} microseconds in all",
+                n(pieces),
+                n(bytes) / 1e6,
+                n(c[DIRECT_NS]) / 1e3,
+                n(c[WRITTEN + 1]) / 1e6,
+                n(c[FEEDER_NS]) / 1e3,
+                n(c[FLUSHES]),
+                n(c[FLUSHES + 1]),
+                n(c[FLUSH_NS]) / 1e3,
+            );
+        }
+    }
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let e = |event: Event| (n(c[2 * event as usize]), mb(c[2 * event as usize + 1]));
     let [w, f, r, k, t, m, p, i, l] = [
@@ -2090,26 +2072,6 @@ mod tests {
             out.push((at, to));
         }
         out
-    }
-
-    #[test]
-    fn a_range_is_cut_at_the_stripes_bounds_each_piece_under_its_own_lock() {
-        let size = 1usize << STRIPE_SHIFT;
-        let from = 5 * size - 10;
-        let to = (STRIPES + 7) * size + 3;
-        let spans: Vec<_> = stripe_spans(from, to).collect();
-        assert_eq!(spans.first().map(|s| s.1), Some(from));
-        assert_eq!(spans.last().map(|s| s.2), Some(to));
-        for w in spans.windows(2) {
-            assert_eq!(w[0].2, w[1].1, "the pieces follow on");
-        }
-        for &(lock, at, till) in &spans {
-            assert!(at < till);
-            assert_eq!(at >> STRIPE_SHIFT, (till - 1) >> STRIPE_SHIFT, "one stripe a piece");
-            assert_eq!(lock, (at >> STRIPE_SHIFT) % STRIPES);
-        }
-        assert_eq!(stripe_spans(from, from).count(), 0);
-        assert_eq!(stripe_spans(size, size + 1).collect::<Vec<_>>(), vec![(1, size, size + 1)]);
     }
 
     #[test]

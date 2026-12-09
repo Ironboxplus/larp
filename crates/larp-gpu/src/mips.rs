@@ -1931,7 +1931,11 @@ pub(crate) fn kept_bytes() -> u64 {
 /// at times. Its exchanges are queued as a storage worker's are
 /// ([`exchange`]); a storage worker's keep looks too (`Store::keep`).
 pub(crate) fn submission() {
-    let compaction = COMPACT_LOOKS.fetch_add(1, Relaxed) % COMPACT_EVERY == 0;
+    let seq = COMPACT_LOOKS.fetch_add(1, Relaxed);
+    let cadence = compact_cadence(COMPACT_BACKOFF.load(Relaxed), crate::cardmem::last_figures());
+    let next = COMPACT_NEXT.load(Relaxed);
+    let compaction = seq >= next
+        && COMPACT_NEXT.compare_exchange(next, seq.saturating_add(cadence), Relaxed, Relaxed).is_ok();
     {
         let mut due = COMPACT_DUE.lock().unwrap_or_else(|e| e.into_inner());
         due.0 = true;
@@ -2015,15 +2019,40 @@ const COMPACT_MOST_TEXTURES: usize = 48;
 /// (thousandths of its size).
 const COMPACT_HEAPS: usize = 64;
 const SPARSE_MILLI: u64 = 500;
-/// Submissions between two looks.
+/// Submissions between two looks under normal/tight VRAM.
 const COMPACT_EVERY: u64 = 4;
+/// Submissions between two looks when VRAM has at least [`COMPACT_HEADROOM`]
+/// below target, preventing unnecessary GPU copies and `MIPS` mutex scans.
+const COMPACT_RELAXED_EVERY: u64 = 64;
+const COMPACT_HEADROOM: u64 = 512 << 20;
+/// Maximum submission interval when repeated relocations fail with `no_room`.
+const COMPACT_MAX_EVERY: u64 = 1024;
+const COMPACT_MAX_BACKOFF: u64 = 256;
 /// Relocations refused in a look before it ends (no room in fuller heaps).
 const COMPACT_MOST_REFUSED: u32 = 4;
 
 static COMPACT_LOOKS: AtomicU64 = AtomicU64::new(0);
+static COMPACT_NEXT: AtomicU64 = AtomicU64::new(0);
+static COMPACT_BACKOFF: AtomicU64 = AtomicU64::new(1);
 /// Since the start: textures moved and their bytes, kept ones dropped from
 /// sparse heaps, moves refused.
 static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Effective submissions between compaction looks given the current zero-progress
+/// backoff multiplier (`1..=COMPACT_MAX_BACKOFF`) and the last VRAM figures.
+fn compact_cadence(backoff: u64, figures: Option<crate::cardmem::Figures>) -> u64 {
+    let backoff = backoff.clamp(1, COMPACT_MAX_BACKOFF);
+    match figures {
+        Some(f) if f.used >= f.target() => {
+            // Under real VRAM pressure: keep compaction responsive (at most 4x backoff).
+            COMPACT_EVERY.saturating_mul(backoff.min(4))
+        }
+        Some(f) if f.used.saturating_add(COMPACT_HEADROOM) < f.target() => {
+            COMPACT_RELAXED_EVERY.saturating_mul(backoff).min(COMPACT_MAX_EVERY)
+        }
+        _ => COMPACT_EVERY.saturating_mul(backoff).min(COMPACT_MAX_EVERY),
+    }
+}
 
 /// The subresources of a texture of `desc` with one plane; none for a format
 /// of several planes (depth with stencil, video).
@@ -2066,7 +2095,10 @@ struct Group {
 /// under it again where nothing changed meanwhile ([`movable`]).
 fn compact_look() {
     let Some(host) = crate::host::host() else { return };
-    let Some(order) = with_mips(compact) else { return };
+    let Some(order) = with_mips(compact) else {
+        COMPACT_BACKOFF.store(1, Relaxed);
+        return;
+    };
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
     let mut placed = Vec::new();
     for g in order {
@@ -2086,8 +2118,17 @@ fn compact_look() {
         placed.push((g, new, count, size));
     }
     if placed.is_empty() {
+        if refused > 0 {
+            let prev = COMPACT_BACKOFF.load(Relaxed).clamp(1, COMPACT_MAX_BACKOFF);
+            let next_backoff = prev.saturating_mul(4).min(COMPACT_MAX_BACKOFF);
+            COMPACT_BACKOFF.store(next_backoff, Relaxed);
+            let cadence = compact_cadence(next_backoff, crate::cardmem::last_figures());
+            let now = COMPACT_LOOKS.load(Relaxed);
+            COMPACT_NEXT.store(now.saturating_add(cadence), Relaxed);
+        }
         return;
     }
+    COMPACT_BACKOFF.store(1, Relaxed);
     let (moved, bytes) = with_mips(|m| {
         let (mut moved, mut bytes) = (0u64, 0u64);
         for (g, new, count, size) in placed {
@@ -2961,6 +3002,38 @@ unsafe fn tight_rows(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod compact_cadence_tests {
+    use super::*;
+    use crate::cardmem::Figures;
+
+    #[test]
+    fn cadence_relaxes_with_vram_headroom_and_backs_off_on_no_room() {
+        let budget = 7188 << 20;
+        let target = Figures { budget, system: budget, used: 0 }.target();
+        let roomy = Some(Figures { budget, system: budget, used: target.saturating_sub(800 << 20) });
+        let near = Some(Figures { budget, system: budget, used: target.saturating_sub(200 << 20) });
+        let over = Some(Figures { budget, system: budget, used: target + (64 << 20) });
+
+        // Plenty of headroom (>512 MiB below target): relaxed base cadence + exponential backoff up to 1024.
+        assert_eq!(compact_cadence(1, roomy), COMPACT_RELAXED_EVERY);
+        assert_eq!(compact_cadence(4, roomy), 256);
+        assert_eq!(compact_cadence(16, roomy), COMPACT_MAX_EVERY);
+        assert_eq!(compact_cadence(256, roomy), COMPACT_MAX_EVERY);
+
+        // Near target (<512 MiB headroom): normal base cadence + exponential backoff up to 1024.
+        assert_eq!(compact_cadence(1, near), COMPACT_EVERY);
+        assert_eq!(compact_cadence(4, near), 16);
+        assert_eq!(compact_cadence(64, near), 256);
+        assert_eq!(compact_cadence(256, near), COMPACT_MAX_EVERY);
+
+        // Over target: stays responsive (backoff capped at 4x = 16 submissions).
+        assert_eq!(compact_cadence(1, over), COMPACT_EVERY);
+        assert_eq!(compact_cadence(4, over), 16);
+        assert_eq!(compact_cadence(256, over), 16);
+    }
 }
 
 #[cfg(test)]
