@@ -799,7 +799,14 @@ pub(crate) mod drawstat {
     pub(crate) const UNORDERED_DECLARED: usize = 74;
     pub(crate) const RESOLVED_FED: usize = 75;
     pub(crate) const TEXTURE_KEPT: usize = 76;
-    const N: usize = 77;
+    /// Root SRVs of tables' constant views bound (`crate::draw`'s `direct_constants`,
+    /// once per list refresh epoch and view, or at every bind of a copy), and of them
+    /// those read past what a list read (`direct_plan`'s `Padded`): filled into scratch
+    /// memory with zeros after, or copied on the card with zeros after.
+    pub(crate) const DIRECT_BOUND: usize = 77;
+    pub(crate) const DIRECT_PADDED_FILLED: usize = 78;
+    pub(crate) const DIRECT_PADDED_CARD: usize = 79;
+    const N: usize = 80;
 
     static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
     /// The fewest dynamic slots free after some were taken (`u64::MAX`:
@@ -944,6 +951,13 @@ pub(crate) mod drawstat {
             v[CONSTANTS_NOT_VIEWED],
             v[CONSTANTS_OTHER_RECORD],
             v[CONSTANTS_OTHER_KIND],
+        );
+        tracing::debug!(
+            "  tables' constant views through root SRVs of their own per frame: {:.0} bound; read past what a list \
+             read, {:.1} filled into scratch memory with zeros after, {:.1} copied on the card with zeros after",
+            v[DIRECT_BOUND],
+            v[DIRECT_PADDED_FILLED],
+            v[DIRECT_PADDED_CARD],
         );
         let finds = &v[FINDS..FINDS + FIND_KINDS];
         tracing::debug!(

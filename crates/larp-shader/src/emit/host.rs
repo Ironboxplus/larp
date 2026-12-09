@@ -145,6 +145,18 @@ impl Host {
         &self,
         stages: &[(&HostShader, D3D12_SHADER_VISIBILITY)],
     ) -> Result<ID3D12RootSignature, String> {
+        self.root_signature_tabled(stages, &[])
+    }
+
+    /// [`Self::root_signature_for`] with the root SRVs at `tabled` slots as one-view
+    /// descriptor tables (as `larp-gpu` binds the root SRVs of table constant views its
+    /// pipeline has no room for).
+    pub fn root_signature_tabled(
+        &self,
+        stages: &[(&HostShader, D3D12_SHADER_VISIBILITY)],
+        tabled: &[u8],
+    ) -> Result<ID3D12RootSignature, String> {
+        let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = stages
             .iter()
             .map(|&(s, vis)| D3D12_ROOT_PARAMETER1 {
@@ -171,6 +183,25 @@ impl Host {
         views.sort_unstable();
         views.dedup();
         for (slot, kind) in views {
+            if kind == 1 && tabled.contains(&slot) {
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                    NumDescriptors: 1,
+                    BaseShaderRegister: u32::from(slot),
+                    RegisterSpace: super::ROOT_CBV_SPACE,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().ok_or("no range")?;
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: range },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+                continue;
+            }
             params.push(D3D12_ROOT_PARAMETER1 {
                 ParameterType: match kind {
                     1 => D3D12_ROOT_PARAMETER_TYPE_SRV,
@@ -243,7 +274,17 @@ impl Host {
         &self,
         cs: &HostShader,
     ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
-        let root = self.root_signature_for(&[(cs, D3D12_SHADER_VISIBILITY_ALL)])?;
+        self.compute_pipeline_tabled(cs, &[])
+    }
+
+    /// [`Self::compute_pipeline`] with the root SRVs at `tabled` slots as one-view tables
+    /// ([`Self::root_signature_tabled`]).
+    pub fn compute_pipeline_tabled(
+        &self,
+        cs: &HostShader,
+        tabled: &[u8],
+    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+        let root = self.root_signature_tabled(&[(cs, D3D12_SHADER_VISIBILITY_ALL)], tabled)?;
         let pso = self.compute_pipeline_with(&root, &cs.dxil)?;
         Ok((root, pso))
     }
@@ -595,5 +636,6 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        direct_constants: Vec::new(),
     }
 }

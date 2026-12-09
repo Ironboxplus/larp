@@ -131,7 +131,7 @@ pub use lower::{
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_DIRECT_BASE, MAX_DIRECT_SLOTS, is_direct_constant_slot, DirectPlan, DirectSource, direct_plan, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -324,6 +324,25 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// The tables' constant views the program reads through a root SRV of
+    /// their own ([`SLOT_DIRECT_BASE`]), not through the lists.
+    pub direct_constants: Vec<DirectConstant>,
+}
+
+/// A table's constant view the shader reads only at offsets fixed in its
+/// code, from one fixed place in its table: as root SRV `t<root_slot>` in
+/// [`ROOT_CBV_SPACE`] (no bounds), which the host binds at the view's
+/// constants with at least `end` bytes readable there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectConstant {
+    /// [`SLOT_DIRECT_BASE`] + k.
+    pub root_slot: u8,
+    /// The table's root parameter.
+    pub table_param: u8,
+    /// The view's entry in the table (its byte offset over 32).
+    pub entry: u32,
+    /// The end of the bytes the shader reads (1..=65536).
+    pub end: u32,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -342,6 +361,32 @@ impl HostShader {
             .unwrap_or(0);
         n.next_multiple_of(4)
     }
+
+    /// The most root signature dwords `larp-gpu`'s host pipeline spends on this
+    /// shader's bindings ([`root_dwords_bound`]).
+    pub fn root_dwords_bound(&self) -> u32 {
+        root_dwords_bound(&self.user_data, &self.root_srvs, self.root_cbvs.len(), self.root_uavs.len())
+    }
+}
+
+/// The dwords D3D12 allows a root signature.
+pub const ROOT_DWORDS: u32 = 64;
+/// The most a graphics stage's bindings may reach ([`HostShader::root_dwords_bound`])
+/// with views read through root SRVs of their own ([`DirectConstant`]): a pipeline's two
+/// stages share [`ROOT_DWORDS`], with room for the quad mask stage's dwords.
+pub const DIRECT_BUDGET_GRAPHICS: u32 = 30;
+/// [`DIRECT_BUDGET_GRAPHICS`] for a compute stage, which has the root signature alone.
+pub const DIRECT_BUDGET_COMPUTE: u32 = 56;
+const _: () = assert!(2 * DIRECT_BUDGET_GRAPHICS + 4 <= ROOT_DWORDS && DIRECT_BUDGET_COMPUTE <= ROOT_DWORDS);
+
+/// The root signature dwords `larp-gpu`'s host pipeline spends at most on bindings of
+/// these: the user data (a multiple of 4), two a root view, one the lists' table
+/// ([`SLOT_TABLES`]), two a root UAV (some are one-view tables, one). One rule for the
+/// translator's budget and the tests, which `larp-gpu` checks its layout against.
+pub fn root_dwords_bound(user_data: &[UserData], root_srvs: &[u8], root_cbvs: usize, root_uavs: usize) -> u32 {
+    let user = user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4);
+    let srvs: u32 = root_srvs.iter().map(|&s| if s == SLOT_TABLES { 1 } else { 2 }).sum();
+    user + srvs + 2 * (root_cbvs + root_uavs) as u32
 }
 
 /// One dword of user data and the root parameter that fills it.
@@ -381,6 +426,14 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// (`lower::with_quad_mask`). Programs of other stages translate as by [`translate`].
 pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_quad_mask(|| translate(container))
+}
+
+/// [`translate`] with every table's constant view read through the lists
+/// ([`SLOT_TABLES`]), none through a root SRV of its own: no
+/// [`HostShader::direct_constants`]. The interface a replacement written for
+/// the translation's (`larp-gpu`'s `shader_replace`) reads its views by.
+pub fn translate_with_lists(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_lists(|| translate(container))
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
@@ -423,6 +476,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        direct_constants: Vec::new(),
         lds_meetings: [0; 2],
     })
 }
@@ -1120,6 +1174,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        direct_constants: l.direct_constants,
     };
     Ok((shader, wave_size))
 }
