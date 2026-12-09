@@ -1527,16 +1527,39 @@ pub(super) fn lane_uniform(
             if st.guards[b][i].is_some() {
                 continue; // lanes outside EXEC keep another value
             }
-            // Inspect every IR read (not just `v.src`) so implicit accumulator
-            // reads (`v_fmac_*`/`v_mac_*`), 16-bit half-preserving destination
-            // reads, 64-bit scalar high dwords, and implicit `VCC`/`M0`/`SCC`
-            // reads are never missed.
-            let alike = inst.reads.iter().all(|&(r, val)| match r {
-                Reg::S(c) if c == EXEC || c == EXEC + 1 => true,
-                Reg::V(_) => same.contains(&val),
-                Reg::S(_) => !tainted.contains(&val) && (!is_mask(val) || same.contains(&val)),
-                Reg::Scc => !tainted.contains(&val),
-                _ => false,
+            // Inspect every operand read (including 64-bit high dwords and
+            // implicit `VCC`/`M0`/`SCC` reads) WITHOUT the EXEC-preservation
+            // old-value read that `ir::build` appends for written VGPRs.
+            // Instructions that implicitly read their destination VGPR
+            // (MAC/FMAC accumulators and 16-bit half-preserving ops) must
+            // still inspect every `inst.reads` entry including the old dst.
+            let reads_old_dst = name.contains("fmac")
+                || name.contains("_mac_")
+                || name.contains("mixlo_f16")
+                || name.contains("mixhi_f16")
+                || name == "v_cvt_f16_f32"
+                || ((name.ends_with("_f16")
+                    || name.ends_with("_u16")
+                    || name.ends_with("_i16")
+                    || name.ends_with("_b16"))
+                    && name != "v_cvt_f32_f16");
+            let op_reads = if reads_old_dst {
+                None
+            } else {
+                Some(crate::ir::operand_reads(p, inst))
+            };
+            let alike = inst.reads.iter().all(|&(r, val)| {
+                if let Some(ops) = &op_reads {
+                    if matches!(r, Reg::V(_)) && !ops.contains(&r) {
+                        return true; // EXEC-preservation old-dst read, unused when unguarded
+                    }
+                }
+                match r {
+                    Reg::S(c) if c == EXEC || c == EXEC + 1 => true,
+                    Reg::V(_) => same.contains(&val),
+                    Reg::S(_) => !tainted.contains(&val) && (!is_mask(val) || same.contains(&val)),
+                    Reg::Scc => !tainted.contains(&val),
+                }
             });
             if alike {
                 same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
@@ -17359,12 +17382,23 @@ mod int_image_load_tests {
         let ands = |wave64, lo, hi| dxil_ands(&emit_lane_number_ps(wave64, lo, hi));
         let (wave32, wave64) = (ands(false, true, false), ands(true, true, false));
         assert_eq!(wave32, wave64 + 1, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
-        // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
-        // It takes the same lane, so in a wave32 program it is masked too (one
-        // `and` more): no lane of the console's wave is past 31, and it adds
-        // nothing, where the host's lanes 32 to 63 would have added 0 to 31.
-        let (wave32, wave64) = (ands(false, false, true), ands(true, false, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
+        // `v_mbcnt_hi_u32_b32 vN, -1, 0` counts the lanes below from lane 32 on.
+        // In a wave32 program the lane is masked with `& 31`, so `lane < 32` is
+        // always true and range-bound folding reduces the high-half count (and
+        // its `waveGetLaneIndex` call) away to `0`, whereas wave64 keeps reading
+        // the lane index so lanes 32 to 63 add 0 to 31.
+        let (hi_w32, hi_w64) = (
+            emit_lane_number_ps(false, false, true),
+            emit_lane_number_ps(true, false, true),
+        );
+        assert_eq!(dxil_ands(&hi_w32), 0, "high half in wave32 folds away after masking");
+        assert_eq!(
+            dxil_calls(&hi_w64),
+            dxil_calls(&hi_w32) + 1,
+            "wave32 high half drops waveGetLaneIndex; wave64 keeps it: wave32 {}, wave64 {}",
+            dxil_calls(&hi_w32),
+            dxil_calls(&hi_w64),
+        );
         // The pair, low half then high half added to it, is how a 64-lane wave's
         // lane number is taken. Both instructions use the one masked lane: one
         // `and` more for the two of them.

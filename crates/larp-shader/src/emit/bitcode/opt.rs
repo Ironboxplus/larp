@@ -11339,10 +11339,9 @@ mod tests {
         let mut f32_masks = Vec::new();
         for &id in &m.blocks[b].body {
             if let Op::Call(f, args) = &m.insts[id as usize].op {
-                let mask = m.int_k(args[4]).map(|k| k.1 as u8);
                 match m.funcs[*f as usize].name.as_str() {
-                    "dx.op.rawBufferLoad.i32" => i32_masks.push(mask.unwrap()),
-                    "dx.op.rawBufferLoad.f32" => f32_masks.push(mask.unwrap()),
+                    "dx.op.rawBufferLoad.i32" => i32_masks.push(m.int_k(args[4]).unwrap().1 as u8),
+                    "dx.op.rawBufferLoad.f32" => f32_masks.push(m.int_k(args[4]).unwrap().1 as u8),
                     _ => {}
                 }
             }
