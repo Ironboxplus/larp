@@ -2052,11 +2052,7 @@ fn view_bias(
     if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
         return (address & 15) as u32;
     }
-    find(address).map_or(0, |s| {
-        // SAFETY: a live buffer.
-        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-        ((s.gpu(address) - base) & 15) as u32
-    })
+    find(address).map_or(0, |s| (s.offset(address) & 15) as u32)
 }
 
 /// Brings a root shader resource view at `address` in `shadow` up to date
@@ -3489,13 +3485,17 @@ impl State {
         });
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        let pso_raw = p.pso.as_raw() as usize;
+        if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
+            self.host_pipeline = pso_raw;
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
+            // `keep` returns true only on the first sight of `pso` on this list,
+            // avoiding redundant `pipelines` mutex locks and string lookups on repeats.
+            if list.keep(&p.pso) {
+                list.used_pipeline(&p.name);
+            }
             list.keep(&p.root);
         }
         for stage in &p.stages {
@@ -3801,9 +3801,7 @@ impl State {
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
                 self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    let offset = s.gpu(*a) - base;
+                    let offset = s.offset(*a);
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
                     // (`larp_shader::emit::USER_VIEW_BIAS`).
@@ -3879,9 +3877,7 @@ impl State {
                 return None;
             };
             refresh_root_srv(list, &s, address, size, s.left(address));
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-            (s.gpu(address), s.gpu(address) - base)
+            (s.gpu(address), s.offset(address))
         };
         match (biased, offset & 15) {
             (true, bias) => Some(gpu - bias),
@@ -4585,10 +4581,8 @@ impl State {
         // A host copy at a title address: its buffer and the address's
         // offset there.
         let copy_at = |s: &crate::shadow::Shadow, address: u64| -> (ID3D12Resource, u64, String, u64) {
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let what = format!("copy {} {}", s.id(), s.placement());
-            (s.buffer.clone(), s.gpu(address) - base, what, s.left(address))
+            (s.buffer.clone(), s.offset(address), what, s.left(address))
         };
         // A buffer view's host bytes: the copy the slot's making finds.
         let buffer_view = |view: &View| -> Option<(u64, u64, Host)> {
@@ -5333,6 +5327,37 @@ impl State {
     /// records. (The translator reads every view descriptor of a table
     /// through the stage's lists; such a stage reads samplers alone through
     /// its tables.)
+    /// Mirrors a sampler table whose entries all lie in the same sampler heap:
+    /// resolves the host heap once per table and uses the lock-free sampler
+    /// fast path for already-mirrored slots.
+    fn sampler_table_entries(&self, list: &HostList, table: u64, used: &[UsedResource], compute: bool) {
+        let Some(heap) = self.heap_of(table) else {
+            return;
+        };
+        if !heap.samplers() {
+            for u in used {
+                if !self.past_host(u, compute) {
+                    self.table_entry(list, u, compute);
+                }
+            }
+            return;
+        }
+        let Some(host) = heap.host() else {
+            return;
+        };
+        let count = host.count();
+        for u in used {
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            let Some(index) = heap.index(handle) else {
+                continue;
+            };
+            if index >= count {
+                continue;
+            }
+            host.mirror_sampler_fast(index, handle);
+        }
+    }
+
     fn sampler_tables(&self, list: &HostList, used: &[UsedResource], compute: bool) {
         #[cfg(feature = "diagnostics")]
         let _whole = {
@@ -5340,14 +5365,35 @@ impl State {
             drawstat::span(drawstat::TABLES, drawstat::TABLES_T)
         };
         // (The plan's entries read through tables.)
+        let mut last: Option<(u8, u64, &crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
         for u in used {
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-                continue;
+            let (table, heap, host) = match last {
+                Some((slot, table, heap, host)) if slot == u.slot => (table, heap, host),
+                _ => {
+                    let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+                        continue;
+                    };
+                    let Some(heap) = self.heap_of(table) else {
+                        continue;
+                    };
+                    if !heap.samplers() {
+                        continue;
+                    }
+                    let Some(host) = heap.host() else {
+                        continue;
+                    };
+                    last = Some((u.slot, table, heap, host));
+                    (table, heap, host)
+                }
             };
-            if self.heap_of(table).is_some_and(|h| h.samplers()) && !self.past_host(u, compute) {
-                self.table_entry(list, u, compute);
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            if let Some(index) = heap.index(handle)
+                && index < host.count()
+            {
+                host.mirror_sampler_fast(index, handle);
             }
         }
+        let _ = list;
     }
 
     /// The view tables the stage of `t` reads, as lists of host view slots
@@ -5458,11 +5504,7 @@ impl State {
             // is a sampler heap: the table is of the view heap exactly
             // when it lies in it.)
             let Some(first) = heap.index(table) else {
-                for u in &table_plan.used {
-                    if !self.past_host(u, compute) {
-                        self.table_entry(list, u, compute);
-                    }
-                }
+                self.sampler_table_entries(list, table, &table_plan.used, compute);
                 continue;
             };
             #[cfg(feature = "diagnostics")]

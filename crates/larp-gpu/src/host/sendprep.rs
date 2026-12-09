@@ -293,6 +293,10 @@ fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
 /// Splits `lists` into safe closed groups when worthwhile and sends each group
 /// atomically under a single `host.submitted` lock hold via `execute_late_locked`.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
+    let _zones = crate::submitzones::submission();
+    crate::submitzones::to(crate::submitzones::Place::Sweep);
+    host.sweep(true);
+    crate::submitzones::to(crate::submitzones::Place::Lock);
     let n = lists.len();
     if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
         let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());

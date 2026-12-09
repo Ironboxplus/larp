@@ -4025,6 +4025,62 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
+/// Places of a list's `kept_lately` (lock-free fast path for [`HostList::keep`]).
+const KEPT_LATELY: usize = 16;
+
+/// Direct-mapped thread-local dedup cache for [`HostList::defer_refresh`] and
+/// [`HostList::defer_exact`], keyed by `(list_id, refresh_epoch)` plus
+/// `(shadow_ptr, address, tagged_len)`. Any `defer_copy`, `defer`, or list
+/// `clear()` changes `(list_id, refresh_epoch)`, immediately invalidating stale
+/// hits without locking `Deferred`.
+const REFRESH_TLS_SLOTS: usize = 64;
+
+struct RefreshTls {
+    key: (u64, u64),
+    slots: [(usize, usize, usize); REFRESH_TLS_SLOTS],
+}
+
+impl Default for RefreshTls {
+    fn default() -> Self {
+        Self {
+            key: (0, 0),
+            slots: [(0, 0, 0); REFRESH_TLS_SLOTS],
+        }
+    }
+}
+
+impl RefreshTls {
+    #[inline]
+    fn slot(entry: (usize, usize, usize)) -> usize {
+        let mut h = entry.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= entry.1.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= entry.2.wrapping_mul(0x94D0_49BB_1331_11EB);
+        (h ^ (h >> 32)) as usize & (REFRESH_TLS_SLOTS - 1)
+    }
+
+    #[inline]
+    fn seen(&mut self, list_key: (u64, u64), entry: (usize, usize, usize)) -> bool {
+        if self.key != list_key {
+            self.key = list_key;
+            self.slots.fill((0, 0, 0));
+            return false;
+        }
+        self.slots[Self::slot(entry)] == entry
+    }
+
+    #[inline]
+    fn note(&mut self, list_key: (u64, u64), entry: (usize, usize, usize)) {
+        if self.key != list_key {
+            self.key = list_key;
+            self.slots.fill((0, 0, 0));
+        }
+        self.slots[Self::slot(entry)] = entry;
+    }
+}
+
+thread_local! {
+    static REFRESH_TLS: std::cell::RefCell<RefreshTls> = std::cell::RefCell::new(RefreshTls::default());
+}
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -4040,6 +4096,11 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// COM objects the list already keeps (`Deferred::kept_ids`), each at the
+    /// slot its raw pointer hashes to (0 for none): [`HostList::keep`] returns
+    /// false without taking the `deferred` mutex when already kept. Written
+    /// under `deferred` and cleared under `deferred` in [`HostList::clear`].
+    kept_lately: [std::sync::atomic::AtomicUsize; KEPT_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -4116,9 +4177,10 @@ pub(crate) struct HostList {
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
     /// A device-local buffer constant buffer views of the list read, filled by copies on the card ([`HostList::card_constants`]):
-    /// the buffer, the bytes used, and whether it is in the constant buffer
-    /// state (it decays to the common state when a submission has run).
-    card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
+    /// the buffer, its cached GPU virtual address, the bytes used, and whether
+    /// it is in the constant buffer state (it decays to the common state when a
+    /// submission has run).
+    card_constants: Mutex<Option<(ID3D12Resource, u64, u64, bool)>>,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -8569,6 +8631,7 @@ impl Host {
                 list7,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
+                kept_lately: Default::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -11443,6 +11506,10 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         }
+        let _zones = crate::submitzones::submission();
+        crate::submitzones::to(crate::submitzones::Place::Sweep);
+        self.sweep(true);
+        crate::submitzones::to(crate::submitzones::Place::Lock);
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         self.execute_late_locked(&mut submitted, lists, order, queue, after);
     }
@@ -11610,7 +11677,7 @@ impl Host {
     /// Runs [`sweep`] outside `self.submitted.lock()` before a submission starts:
     /// immediately when no flights are in the air, or after [`SWEEP_SETTLE_MS`]
     /// while flights stay in the air.
-    fn sweep(&self, late: bool) {
+    pub(super) fn sweep(&self, late: bool) {
         tick();
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
@@ -12822,6 +12889,9 @@ impl HostList {
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
             }
+            for kept in &self.kept_lately {
+                kept.store(0, Ordering::Relaxed);
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -12842,7 +12912,7 @@ impl HostList {
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
-            (c.1, c.2) = (0, false);
+            (c.2, c.3) = (0, false);
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pix_depth.store(0, Ordering::Relaxed);
@@ -13436,7 +13506,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len, from));
         deferred.refreshed.clear();
-        self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
+        self.refresh_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// `len` bytes of the host copy `shadow` from title
@@ -13453,9 +13523,8 @@ impl HostList {
     /// shaders wrote without the wait; title writes to them reach the copy
     /// first, through its refresh.
     pub(crate) fn card_constants(&self, shadow: &crate::shadow::Shadow, address: u64, len: u64) -> Option<u64> {
-        let (buffer, at) = self.card_constants_at(shadow, address, len)?;
-        // SAFETY: a live buffer.
-        Some(unsafe { buffer.GetGPUVirtualAddress() } + at)
+        let (_, gpu, at) = self.card_constants_inner(shadow, address, len)?;
+        Some(gpu + at)
     }
 
     /// [`Self::card_constants`], as the buffer and the byte in it (on 256
@@ -13467,6 +13536,16 @@ impl HostList {
         address: u64,
         len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
+        let (buffer, _, at) = self.card_constants_inner(shadow, address, len)?;
+        Some((buffer, at))
+    }
+
+    fn card_constants_inner(
+        &self,
+        shadow: &crate::shadow::Shadow,
+        address: u64,
+        len: u64,
+    ) -> Option<(ID3D12Resource, u64, u64)> {
         const SIZE: u64 = 1 << 20;
         let host = host()?;
         let offset = shadow.offset_in(address)?;
@@ -13478,10 +13557,13 @@ impl HostList {
         if c.is_none() {
             let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
             name(&buffer, || "list constants on the card".into());
-            *c = Some((buffer, 0, false));
+            // SAFETY: a live buffer; GPU VA is constant for the buffer's lifetime.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            *c = Some((buffer, gpu, 0, false));
         }
-        let (buffer, used, readable) = c.as_mut()?;
+        let (buffer, gpu, used, readable) = c.as_mut()?;
         let buffer: &ID3D12Resource = buffer;
+        let gpu = *gpu;
         if *used + room > SIZE {
             return None;
         }
@@ -13525,7 +13607,7 @@ impl HostList {
                 address as usize,
                 (address + len) as usize,
             ));
-            Some((buffer.clone(), at))
+            Some((buffer.clone(), gpu, at))
         }
     }
 
@@ -13619,13 +13701,20 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
-        let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        let list_key = self.refresh_key();
+        if REFRESH_TLS.with(|c| c.borrow_mut().seen(list_key, key)) {
+            return;
+        }
+        let mut deferred = self.deferred();
+        let after_key = self.refresh_key();
         if deferred.refreshed.insert(key) {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len, ask));
         }
+        drop(deferred);
+        REFRESH_TLS.with(|c| c.borrow_mut().note(after_key, key));
     }
 
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
@@ -13639,12 +13728,19 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
-        let mut deferred = self.deferred();
         // Apart from a plain refresh of the same range.
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63);
+        let list_key = self.refresh_key();
+        if REFRESH_TLS.with(|c| c.borrow_mut().seen(list_key, key)) {
+            return;
+        }
+        let mut deferred = self.deferred();
+        let after_key = self.refresh_key();
         if deferred.refreshed.insert(key) {
             deferred.copies.push(Step::Exact(shadow.clone(), address, len, ask));
         }
+        drop(deferred);
+        REFRESH_TLS.with(|c| c.borrow_mut().note(after_key, key));
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
@@ -14056,7 +14152,7 @@ impl HostList {
     /// `refreshed` was emptied since. While the key is the same, a refresh
     /// the list asked for is in `refreshed`.
     pub(crate) fn refresh_key(&self) -> (u64, u64) {
-        (self.id(), self.refresh_epoch.load(Ordering::Relaxed))
+        (self.id(), self.refresh_epoch.load(Ordering::Acquire))
     }
 
     /// Diagnostics (the repeat check): whether the list asked a refresh of
@@ -14107,16 +14203,25 @@ impl HostList {
         self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
     }
 
-    /// Keeps `object` alive until the list is reset.
-    pub(crate) fn keep(&self, object: &impl Interface) {
+    /// Keeps `object` alive until the list is reset. Returns `true` if this
+    /// was the list's first hold of `object` since its last reset.
+    pub(crate) fn keep(&self, object: &impl Interface) -> bool {
+        let raw = object.as_raw() as usize;
+        let lately = &self.kept_lately[(raw >> 4) % KEPT_LATELY];
+        if raw != 0 && lately.load(Ordering::Relaxed) == raw {
+            return false;
+        }
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
-            && let Ok(object) = object.cast::<windows::core::IUnknown>()
-        {
+        let first = deferred.kept_ids.insert(raw);
+        if first && let Ok(object) = object.cast::<windows::core::IUnknown>() {
             deferred.kept.push(object);
         }
+        if raw != 0 {
+            lately.store(raw, Ordering::Relaxed);
+        }
+        first
     }
 
     #[cfg(test)]
@@ -14165,7 +14270,7 @@ impl HostList {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.refreshed.clear();
-        self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
+        self.refresh_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
@@ -20344,6 +20449,7 @@ pub(crate) mod pix_test_support {
             list7,
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+            kept_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),
@@ -20519,5 +20625,31 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+#[cfg(test)]
+mod refresh_tls_tests {
+    use super::RefreshTls;
+
+    #[test]
+    fn refresh_tls_dedups_within_epoch_and_invalidates_on_epoch_or_list_change() {
+        let mut tls = RefreshTls::default();
+        let entry_refresh = (0x1000, 0x2000, 256);
+        let entry_exact = (0x1000, 0x2000, 256 | (1usize << 63));
+        assert!(!tls.seen((1, 0), entry_refresh));
+        tls.note((1, 0), entry_refresh);
+        assert!(tls.seen((1, 0), entry_refresh));
+        // Distinct exact vs plain refresh key.
+        assert!(!tls.seen((1, 0), entry_exact));
+        tls.note((1, 0), entry_exact);
+        assert!(tls.seen((1, 0), entry_exact));
+        // Epoch bump (e.g. defer_copy / defer) invalidates immediately.
+        assert!(!tls.seen((1, 1), entry_refresh));
+        assert!(!tls.seen((1, 1), entry_exact));
+        // List reset (id change) also invalidates immediately.
+        tls.note((1, 1), entry_refresh);
+        assert!(tls.seen((1, 1), entry_refresh));
+        assert!(!tls.seen((2, 1), entry_refresh));
     }
 }

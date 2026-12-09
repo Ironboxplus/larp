@@ -1638,6 +1638,28 @@ impl HostHeap {
         let _ = self.make_from(index, handle, by, true);
     }
 
+    /// Lock-free draw-time fast path for sampler heaps: if `index` already
+    /// holds the sampler descriptor matching the current title record at
+    /// `handle`, skip acquiring the stripe mutex completely. Samplers hold no
+    /// host resource (`kept`), never go through `texevents`, and never need
+    /// `readable()`. Falls back to [`HostHeap::mirror`] on any miss or change.
+    #[inline]
+    pub(crate) fn mirror_sampler_fast(&self, index: u32, handle: u64) {
+        debug_assert!(self.sampler);
+        if index < self.count {
+            let [tag, i, generation] = super::read_record::<3>(handle);
+            if tag == VIEW_TAG && generation != 0 {
+                let key = u64::from(generation) << 32 | u64::from(i);
+                if self.made[index as usize].load(std::sync::atomic::Ordering::Acquire) == key {
+                    #[cfg(feature = "diagnostics")]
+                    drawstat::add(drawstat::LOOKED, 1);
+                    return;
+                }
+            }
+        }
+        let _ = self.mirror(index, handle, true);
+    }
+
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
     /// title's write of the record.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
@@ -1906,7 +1928,12 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
-            self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            // For sampler heaps, publish `made` with Release AFTER `make()` writes
+            // the host descriptor so lock-free readers (`mirror_sampler_fast`) with
+            // Acquire observe a fully written descriptor slot.
+            if !self.sampler {
+                self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -1987,6 +2014,9 @@ impl HostHeap {
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             if !skip_keep_none {
                 self.keep(index, kept.flatten());
+            }
+            if self.sampler {
+                self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Release);
             }
         }
         Some(view)
