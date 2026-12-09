@@ -3544,7 +3544,8 @@ impl Module {
         let mut groups: FxHashMap<HandleSig, Vec<usize>> = FxHashMap::default();
         let mut sig_memo: Vec<Option<HandleSig>> = vec![None; self.insts.len()];
         for &b in &tree.order {
-            for &i in &self.blocks[b].body {
+            for pos in 0..self.blocks[b].body.len() {
+                let i = self.blocks[b].body[pos];
                 if uniform(self, i)
                     && let Some(sig) = self.inst_handle_sig(i, 16, &mut sig_memo)
                 {
@@ -6646,7 +6647,8 @@ impl Module {
         let mut bool_no: Option<V> = None;
 
         for &b in &tree.order {
-            for &i in &self.blocks[b].body {
+            for pos in 0..self.blocks[b].body.len() {
+                let i = self.blocks[b].body[pos];
                 // Fold provably non-NaN unordered/ordered compares and bit-level
                 // `(|bits(f)| > 0x7F80_0000)` NaN guards (eliminating the 9-10
                 // instruction NaN-payload fixups emitted around hardware f32->f16
