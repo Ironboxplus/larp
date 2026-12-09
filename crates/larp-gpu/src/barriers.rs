@@ -181,6 +181,14 @@ struct TextureRecord {
     flags: u32,
     _pad: u32,
 }
+
+impl TextureRecord {
+    fn needs_twin(&self) -> bool {
+        self.layout.contains(&LAYOUT_UNORDERED_ACCESS)
+            || (self.access[0] | self.access[1]) & ACCESS_UNORDERED_ACCESS != 0
+    }
+}
+
 /// A texture barrier's first mip level when it names every subresource.
 const ALL_SUBRESOURCES: u32 = u32::MAX;
 const _: () = assert!(size_of::<Group>() == 16);
@@ -921,10 +929,11 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
+        let Some(backing) = crate::resource::host_side(resource, r.needs_twin()) else {
             self.refused += 1;
             return;
         };
+        let copy = &backing.copy;
         // A texture of the layer's own (an object at a loaded handle,
         // `crate::resource::HostTexture::rest`): its uses move it.
         if copy.rest().is_some() {
@@ -932,19 +941,21 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
-        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
+        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, copy)) {
             Some(at) => at,
             None => {
                 self.copies.push(copy.clone());
                 self.copies.len() - 1
             }
         };
-        if let Some(twin) = twin {
+        if backing.has_twin() {
             // The shaders' unordered access is the twin's, a texture the
             // entry does not name: its sync and access also as a global
             // barrier, which orders the twin's writes and reads as the
             // entry orders the depth texture's.
             self.take(Global { sync: r.sync, access: r.access });
+        }
+        if let Some(twin) = backing.twin {
             let [from, to] = r.layout;
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((true, at, twin, r.sub));
