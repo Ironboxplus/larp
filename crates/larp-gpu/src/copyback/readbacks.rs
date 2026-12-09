@@ -492,18 +492,25 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if copies.is_empty() {
         return;
     }
-    // SAFETY: an open list; the card buffers and read-back buffers are live
-    // (the copies hold them); each range lies inside both (the read-back
-    // buffer has the object's size, the card buffer at least that).
+    // SAFETY: an open list; the card buffers (all created via
+    // `Host::owned_title_buffer` in the enhanced-barrier model) and read-back
+    // buffers are live (the copies hold them); each range lies inside both.
+    let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(copies.len());
+    let mut buf_barriers: Vec<crate::barriers::BufferBarrier> = Vec::with_capacity(copies.len());
+    for c in copies {
+        crate::barriers::push_unique_buffer_barrier(
+            &mut seen,
+            &mut buf_barriers,
+            &c.shadow.buffer,
+            [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
+            [
+                crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST,
+                crate::barriers::ACCESS_COPY_SOURCE,
+            ],
+        );
+    }
+    crate::barriers::record_buffers(list, &buf_barriers);
     unsafe {
-        let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(copies.len());
-        let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(copies.len());
-        for c in copies {
-            crate::host::push_unique_uav_barrier(&mut seen, &mut uav_barriers, &c.shadow.buffer);
-        }
-        if !uav_barriers.is_empty() {
-            list.ResourceBarrier(&uav_barriers);
-        }
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);

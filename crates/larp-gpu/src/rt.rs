@@ -2306,7 +2306,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.noted_barrier();
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
-            l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
+            l4.ResourceBarrier(&[crate::host::uav_barrier_for(&from_resource)]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         if let (Some(f), Some(r)) = (&from_range, &range) {
@@ -3510,9 +3510,7 @@ fn give_sizes(
         }
         l.keep(&post.resource);
     }
-    let mut written_copies: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
-    let mut seen: Vec<*mut std::ffi::c_void> = Vec::new();
-    let mut copied_uav: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+    let mut copied_any = false;
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3552,16 +3550,16 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
-            crate::host::push_unique_uav_barrier(&mut seen, &mut copied_uav, &copy.buffer);
-            written_copies.push(copy);
+            copied_any = true;
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    if !copied_uav.is_empty() {
-        // SAFETY: an open list; every barrier borrows a live buffer kept in `written_copies`.
-        unsafe { l.list.ResourceBarrier(&copied_uav) };
+    if copied_any {
+        // Synchronize the CopyBufferRegion writes above with subsequent work
+        // via Enhanced Barriers `CopyAfter` (matching `list.rs::copy_owned`),
+        // without naming the `COPY_DEST`-promoted legacy buffer in a UAV barrier.
+        crate::barriers::wait(l, crate::barriers::Wait::CopyAfter);
     }
-    drop(written_copies);
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
@@ -3742,19 +3740,6 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
-        },
-    }
-}
-
-fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                // SAFETY: borrowed pointer; barrier does not release it (same as host::transition).
-                pResource: unsafe { std::mem::transmute_copy(resource) },
-            }),
         },
     }
 }
