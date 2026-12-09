@@ -105,7 +105,7 @@ pub const MASKED_SELECT: u32 = 2048;
 /// `barrier(9)` before `Term::Ret`.
 pub const BARRIERS: u32 = 4096;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | LICM | COALESCE | FINITE_MUL | MASKED_SELECT;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | LICM | COALESCE | FINITE_MUL | MASKED_SELECT | BARRIERS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -3848,18 +3848,16 @@ impl Module {
         }
     }
 
-    /// Whether a `dx.op.*` call is a non-atomic, non-LDS sink store (stage outputs or
-    /// buffer/texture stores) that does not read LDS and is unaffected by a TGSM-only barrier.
-    fn is_non_lds_sink_store(&self, f: u32) -> bool {
+    /// Whether a `dx.op.*` call is a non-aliasing stage output sink store
+    /// (never a UAV buffer/texture store, which could race with earlier loads if
+    /// an execution barrier carrying ThreadGroupSync bit 0 were removed before it).
+    fn is_stage_output_sink_store(&self, f: u32) -> bool {
         let name = self.funcs[f as usize].name.as_str();
         let name = name.strip_prefix("dx.op.").unwrap_or(name);
         name.starts_with("storeOutput")
             || name.starts_with("storeVertexOutput")
             || name.starts_with("storePrimitiveOutput")
             || name == "emitIndices"
-            || name.starts_with("bufferStore")
-            || name.starts_with("rawBufferStore")
-            || name.starts_with("textureStore")
     }
 
 
@@ -4136,7 +4134,7 @@ impl Module {
                                     }
                                     Effect::Lanes => barriers.on_lanes(),
                                     Effect::Writes => {
-                                        if self.is_non_lds_sink_store(f) {
+                                        if self.is_stage_output_sink_store(f) {
                                             barriers.on_non_lds_sink_store();
                                         } else {
                                             barriers.reset();
@@ -7525,26 +7523,35 @@ mod tests {
 
     #[test]
     fn masked_select_gate_disables_pass_on_wave64_hosts() {
+        use crate::emit::TEST_W32_BARRIER_OPT;
         use crate::emit::lower::TEST_HOST_WAVE;
         use crate::emit::shader::effective_module_passes;
 
-        let prev = TEST_HOST_WAVE.replace(Some(64));
+        let prev_wave = TEST_HOST_WAVE.replace(Some(64));
+        let prev_w32 = TEST_W32_BARRIER_OPT.replace(Some(true));
         let wave64_passes = effective_module_passes(MODULE);
         assert_eq!(
-            wave64_passes & MASKED_SELECT,
+            wave64_passes & (MASKED_SELECT | BARRIERS),
             0,
-            "Wave64 host must mask out MASKED_SELECT until Wave64 runtime A/B is verified"
+            "Wave64 host must mask out MASKED_SELECT and BARRIERS"
         );
-        assert_eq!(wave64_passes, MODULE & !MASKED_SELECT);
+        assert_eq!(wave64_passes, MODULE & !(MASKED_SELECT | BARRIERS));
 
         TEST_HOST_WAVE.set(Some(32));
-        let wave32_passes = effective_module_passes(MODULE);
-        assert_ne!(
-            wave32_passes & MASKED_SELECT,
-            0,
-            "Wave32 host must keep MASKED_SELECT enabled"
+        TEST_W32_BARRIER_OPT.set(Some(true));
+        let wave32_on = effective_module_passes(MODULE);
+        assert_eq!(
+            wave32_on & (MASKED_SELECT | BARRIERS),
+            MASKED_SELECT | BARRIERS,
+            "Wave32 host with w32_barrier_opt must keep both MASKED_SELECT and BARRIERS enabled"
         );
-        TEST_HOST_WAVE.set(prev);
+        TEST_W32_BARRIER_OPT.set(Some(false));
+        let wave32_off = effective_module_passes(MODULE);
+        assert_eq!(wave32_off & BARRIERS, 0, "w32_barrier_opt=false must mask out BARRIERS");
+        assert_ne!(wave32_off & MASKED_SELECT, 0, "w32_barrier_opt=false must keep MASKED_SELECT");
+
+        TEST_W32_BARRIER_OPT.set(prev_w32);
+        TEST_HOST_WAVE.set(prev_wave);
     }
 
     #[test]
@@ -10050,9 +10057,9 @@ mod tests {
         assert_eq!(HOIST, 128);
         assert_eq!((DEAD | FOLD | REUSE | FACTS | LOADS | FIRST | FIXED) & HOIST, 0);
         assert_eq!(MODULE & HOIST, HOIST);
-        assert_eq!(ALL, 4095);
+        assert_eq!(ALL, 8191);
         assert_eq!(crate::emit::parse_shader_opt(None), ALL);
-        assert_eq!(crate::emit::parse_shader_opt(Some("0xf7f")), ALL & !HOIST);
+        assert_eq!(crate::emit::parse_shader_opt(Some("0x1f7f")), ALL & !HOIST);
         assert_eq!(crate::emit::parse_shader_opt(Some("0x80")), HOIST);
 
         // The module `Shader::finish` optimises, by `LARP_SHADER_OPT`.
@@ -12335,7 +12342,7 @@ mod barrier_opt_tests {
 
     #[test]
     fn dead_trailing_tgsm_barrier_dropped_while_uav_and_fence_only_kept() {
-        // Positive: trailing B(9) before Ret with no subsequent LDS read/write is dropped.
+        // Positive: trailing B(9) before Ret with no subsequent UAV store or LDS read/write is dropped.
         let mut s = Shader::new(false);
         s.lds_dwords = 4;
         let b = s.entry;
@@ -12345,16 +12352,38 @@ mod barrier_opt_tests {
         s.m.store(b, p0, zero);
         emit_barrier(&mut s, b, 9); // live before load
         let v = s.m.load(b, p0);
-        emit_barrier(&mut s, b, 9); // dead tail before Ret -> drop
         let uav = s.root_uav_handle(0);
         let undef = s.m.undef(s.t.i32);
         let mask = s.m.i8(1);
         let align = s.m.i32(4);
         let void = s.t.void;
         s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, undef, v, undef, undef, undef, mask, align]);
+        emit_barrier(&mut s, b, 9); // dead tail after store before Ret -> drop
         s.m.terminate(b, Term::Ret);
         s.m.optimise(BARRIERS);
         assert_eq!(s.m.barrier_modes(), vec![9]);
+
+        // Negative 0: B(9) BEFORE a trailing rawBufferStore.i32 carries ThreadGroupSync bit 0
+        // and must stay to avoid removing execution sync separating earlier loads from the store.
+        let mut before_uav = Shader::new(false);
+        before_uav.lds_dwords = 4;
+        let b = before_uav.entry;
+        let lds = before_uav.lds();
+        let zero = before_uav.m.i32(0);
+        let p0 = before_uav.m.element(b, lds, zero);
+        before_uav.m.store(b, p0, zero);
+        emit_barrier(&mut before_uav, b, 9);
+        let v = before_uav.m.load(b, p0);
+        emit_barrier(&mut before_uav, b, 9); // execution barrier before UAV store -> must keep
+        let uav = before_uav.root_uav_handle(0);
+        let undef = before_uav.m.undef(before_uav.t.i32);
+        let mask = before_uav.m.i8(1);
+        let align = before_uav.m.i32(4);
+        let void = before_uav.t.void;
+        before_uav.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, undef, v, undef, undef, undef, mask, align]);
+        before_uav.m.terminate(b, Term::Ret);
+        before_uav.m.optimise(BARRIERS);
+        assert_eq!(before_uav.m.barrier_modes(), vec![9, 9]);
 
         // Negative 1: trailing B(11) has UAV fence bit 2 -> must stay.
         let mut uav_b = Shader::new(false);

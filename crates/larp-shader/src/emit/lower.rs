@@ -560,8 +560,10 @@ impl<'a> Fixed<'a> {
             left: if crate::ir::gone_on() { left } else { Vec::new() },
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             writes_uavs: p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-                matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                    && (i.name().contains("store") || i.name().contains("atomic"))
+                matches!(
+                    i.fields,
+                    Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. }
+                ) && (i.name().contains("store") || i.name().contains("atomic"))
             }),
         }
     }
@@ -1509,34 +1511,32 @@ pub(super) fn lane_uniform(
         }
         for (i, inst) in block.insts.iter().enumerate() {
             let name = inst.name();
-            let ops: Vec<Operand> = match &inst.fields {
+            match &inst.fields {
                 Fields::Valu(v)
                     if v.dpp.is_none()
                         && v.sdwa.is_none()
                         && !name.starts_with("v_mbcnt")
                         && !name.starts_with("v_cmpx")
-                        && !name.contains("lane") =>
-                {
-                    v.src.clone()
-                }
+                        && !name.starts_with("v_interp_")
+                        && !name.starts_with("v_movrel")
+                        && !name.starts_with("v_swap")
+                        && !name.starts_with("v_div_fmas")
+                        && !name.contains("lane") => {}
                 _ => continue,
-            };
+            }
             if st.guards[b][i].is_some() {
                 continue; // lanes outside EXEC keep another value
             }
-            let alike = ops.iter().all(|op| match *op {
-                Operand::Vector { reg, .. } => {
-                    // every dword of the operand the instruction reads from that register on
-                    let read: Vec<Value> =
-                        inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
-                    !read.is_empty() && read.iter().all(|x| same.contains(x))
-                }
-                // a scalar is one value unless derived from per-lane waterfall/own_bits or a lane mask
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code))
-                        .is_none_or(|x| !tainted.contains(&x) && (!is_mask(x) || same.contains(&x)))
-                }
-                _ => true,
+            // Inspect every IR read (not just `v.src`) so implicit accumulator
+            // reads (`v_fmac_*`/`v_mac_*`), 16-bit half-preserving destination
+            // reads, 64-bit scalar high dwords, and implicit `VCC`/`M0`/`SCC`
+            // reads are never missed.
+            let alike = inst.reads.iter().all(|&(r, val)| match r {
+                Reg::S(c) if c == EXEC || c == EXEC + 1 => true,
+                Reg::V(_) => same.contains(&val),
+                Reg::S(_) => !tainted.contains(&val) && (!is_mask(val) || same.contains(&val)),
+                Reg::Scc => !tainted.contains(&val),
+                _ => false,
             });
             if alike {
                 same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
@@ -3622,6 +3622,25 @@ impl<'a> Lower<'a> {
         };
         let mut per_lane = x.res.waterfall.reads.clone();
         per_lane.extend(own_bits.totals.iter().chain(&own_bits.alike).copied());
+        // Host-wave-local `v_readfirstlane_b32` in `!all[b]` blocks reads each
+        // host half-wave's own first lane (which can differ between console
+        // lanes 0..31 and 32..63); taint its SGPR output so `lane_uniform`
+        // never treats VGPRs derived from it as console-wave uniform.
+        if let Some((_, false, all)) = &exchange {
+            for (b, block) in p.blocks.iter().enumerate() {
+                if !all.get(b).copied().unwrap_or(false) {
+                    for inst in &block.insts {
+                        if inst.name() == "v_readfirstlane_b32" {
+                            for &(r, w) in &inst.writes {
+                                if matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1) {
+                                    per_lane.push(w);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let made_of = match &exchange {
             Some((_, false, all)) if CONSOLE_BRANCHES.get() && !LOCAL_WAVES.get() => {
                 scalar_made(p, x.st, all, &per_lane)
@@ -4499,7 +4518,9 @@ impl<'a> Lower<'a> {
             // Run the exact module optimisation pass that `finish()` executes so the
             // stats below inspect the post-optimisation IR (`finish()` re-running on an
             // already-optimised module is idempotent).
-            let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+            let passes = super::shader::effective_module_passes(
+                super::shader_opt() & super::bitcode::opt::MODULE,
+            );
             if passes != 0 {
                 self.s.m.optimise(passes);
             }
@@ -18167,6 +18188,29 @@ mod w32_barrier_opt_tests {
         // With `strict = false` (default-off path), upstream behavior is preserved bit-for-bit.
         let uni_off = lane_uniform(&p_uni, &st_uni, &all_true, &[s4_val], false);
         assert!(uni_off.contains(&v1_val) && uni_off.contains(&v2_val));
+
+        // 8. lane_uniform must inspect implicit accumulator destination reads (`v_fmac_f32 v0, s4, v2`
+        //    where s4 and v2 are uniform but initial accumulator v0 is lane-varying): `v0` must NEVER
+        //    be marked uniform.
+        let acc_words = [
+            0xBE84_0381u32, // s_mov_b32 s4, 1
+            0x7E04_0282,    // v_mov_b32 v2, 2 (uniform)
+            0x5600_0404,    // v_fmac_f32 v0, s4, v2 (VOP2 op 0x2b: uniform srcs, lane-varying v0 acc)
+            0xBF81_0000,
+        ];
+        let code_acc: Vec<u8> = acc_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p_acc = ir::build(&code_acc, true, 8).expect("ir::build");
+        let st_acc = structure::structure(&p_acc).expect("structure");
+        assert_eq!(p_acc.blocks[0].insts[2].name(), "v_fmac_f32");
+        let v2_acc = p_acc.blocks[0].insts[1].writes[0].1;
+        let v0_acc = p_acc.blocks[0].insts[2].writes[0].1;
+        let all_acc = vec![true; p_acc.blocks.len()];
+        let uni_acc = lane_uniform(&p_acc, &st_acc, &all_acc, &[], true);
+        assert!(uni_acc.contains(&v2_acc), "uniform v2 must be marked uniform");
+        assert!(
+            !uni_acc.contains(&v0_acc),
+            "v_fmac_f32 accumulating into lane-varying v0 must NEVER be marked uniform"
+        );
     }
 }
 

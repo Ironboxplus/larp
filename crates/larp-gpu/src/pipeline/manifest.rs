@@ -73,6 +73,10 @@ const RUNTIME_ONLY: [&str; 20] = [
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+/// Translator switches hashed via their effective host-gated value in
+/// [`translation_settings_for`] rather than raw env strings, so toggling them
+/// on hosts where they are a no-op (e.g. Wave64) does not invalidate warm manifests.
+const EFFECTIVE_TRANSLATION_VARS: [&str; 1] = ["LARP_W32_BARRIER_OPT"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -564,6 +568,7 @@ fn affects_blobs(key: &OsStr) -> bool {
     (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+        && !EFFECTIVE_TRANSLATION_VARS.contains(&key.as_str())
 }
 
 /// Those of `vars` that [`affects_blobs`], sorted by name and value.

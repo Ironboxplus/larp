@@ -3304,6 +3304,7 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        let prev_views = self.heaps[0];
         self.heaps = [0; 2];
         self.heap_tables = Default::default();
         for &h in heaps {
@@ -3311,6 +3312,11 @@ impl State {
                 let samplers = crate::descriptor::heap(h).samplers();
                 self.heaps[usize::from(samplers)] = h as usize;
             }
+        }
+        // `direct_table` caches GPU descriptor handles tied to `self.heaps[0]`;
+        // switching the bound view heap mid-list invalidates those handles.
+        if self.heaps[0] != prev_views {
+            self.direct.forget();
         }
     }
 
@@ -4459,9 +4465,6 @@ impl State {
     ) -> Option<(&'static crate::descriptor::host::HostHeap, usize, Option<(u64, u32)>)> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
-        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(d.table_param)) else {
-            return None;
-        };
         let heap: &'static crate::descriptor::Heap = match self.heaps[0] {
             0 => return None,
             h => crate::descriptor::heap(h as This),
@@ -4469,6 +4472,9 @@ impl State {
         let host = heap.host()?;
         let heap_key = std::ptr::from_ref(heap) as usize;
         let none = Some((host, heap_key, None));
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(d.table_param)) else {
+            return none;
+        };
         if heap.index(table).is_none() || d.entry >= entries_in(heap, table) {
             return none;
         }

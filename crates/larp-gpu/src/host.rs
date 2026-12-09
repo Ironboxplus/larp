@@ -5274,7 +5274,7 @@ pub(crate) fn card_fetch_root_signature(device: &ID3D12Device) -> windows::core:
 /// one left the card's load units waiting. A change in the steps of one
 /// thread always changes that thread's hash; the last mixing keeps changes
 /// in several threads from cancelling out in the sum.
-/// Written with structured buffers of dwords, the root signature
+/// Written with `uint4` structured buffers, the root signature
 /// [`card_compare_root_signature`]'s, a group's hashes summed by its first
 /// thread from shared memory, no atomics there: the author's
 /// `ByteAddressBuffer`/`Load4` form and embedded root signature are not
@@ -5432,7 +5432,7 @@ pub(crate) fn inflight_gets_slot(k: u32, floor: u32, slots: u32) -> bool {
 /// its dword in `differs`) is written: the ticket, also one that got no
 /// slot (the landing repeats the test with the plan's `landed`), or
 /// [`INFLIGHT_NONE`].
-/// Written as [`CARD_COMPARE_WIDE`] is (structured buffers of dwords, the root
+/// Written as [`CARD_COMPARE_WIDE`] is (`uint4` structured buffers, the root
 /// signature [`card_fetch_root_signature`]'s), not as the author's
 /// `ByteAddressBuffer` form with an embedded root signature, which Wine's
 /// own compiler does not take.
