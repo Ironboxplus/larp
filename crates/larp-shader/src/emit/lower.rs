@@ -5965,6 +5965,11 @@ impl<'a> Lower<'a> {
         self.s.op(self.cur, "binary.f16", Attr::ReadNone, f16t, op, &[a, b])
     }
 
+    fn tertiary_f16(&mut self, op: u32, a: V, b: V, c: V) -> V {
+        let f16t = self.s.m.half();
+        self.s.op(self.cur, "tertiary.f16", Attr::ReadNone, f16t, op, &[a, b, c])
+    }
+
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
         // On NVIDIA, D3D12 `dx.op.legacyF32ToF16` rounds toward zero in a
@@ -6158,6 +6163,9 @@ impl<'a> Lower<'a> {
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
         let median = self.binary(35, lo, t);
+        if host_float_bits() & 4 != 0 {
+            return median;
+        }
         let least = self.binary(36, lo, third);
         let nan_a = self.is_nan_f32(a);
         let nan_b = self.is_nan_f32(b);
@@ -12844,6 +12852,63 @@ impl<'a> Lower<'a> {
             let r = self.unary_f16(op, a);
             return half_result(self, r);
         }
+        if native_f16
+            && host_float_bits() & 2 != 0
+            && matches!(name, "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16")
+        {
+            let (a, b) = (self.half_f16_src(inst, 0)?, self.half_f16_src(inst, 1)?);
+            let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
+                let Some(Operand::Vector { reg, .. }) = v.dst else {
+                    return Err("an accumulator");
+                };
+                let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
+                let x = if v.opsel >> 3 & 1 != 0 {
+                    let k16 = self.s.m.i32(16);
+                    self.s.m.bin(c, Bin::LShr, x, k16)
+                } else {
+                    x
+                };
+                let m = self.s.m.i32(0xFFFF);
+                let x = self.s.m.bin(c, Bin::And, x, m);
+                self.i32_to_half(x)
+            } else {
+                self.half_f16_src(inst, 2)?
+            };
+            let r = self.tertiary_f16(46, a, b, acc);
+            return half_result(self, r);
+        }
+        if native_f16 && host_float_bits() & 4 != 0 && name == "v_med3_f16" {
+            let (a, b, acc) = (
+                self.half_f16_src(inst, 0)?,
+                self.half_f16_src(inst, 1)?,
+                self.half_f16_src(inst, 2)?,
+            );
+            let lo = self.binary_f16(36, a, b);
+            let hi = self.binary_f16(35, a, b);
+            let t = self.binary_f16(36, hi, acc);
+            let r = self.binary_f16(35, lo, t);
+            return half_result(self, r);
+        }
+        if native_f16
+            && host_float_bits() & 2 != 0
+            && matches!(
+                name,
+                "v_rcp_f16" | "v_sqrt_f16" | "v_rsq_f16" | "v_log_f16" | "v_exp_f16"
+            )
+        {
+            let a = self.half_f16_src(inst, 0)?;
+            let r = match name {
+                "v_rcp_f16" => {
+                    let one = self.s.m.f16(0x3C00);
+                    self.s.m.bin(c, Bin::SDiv, one, a)
+                }
+                "v_sqrt_f16" => self.unary_f16(24, a),
+                "v_rsq_f16" => self.unary_f16(25, a),
+                "v_log_f16" => self.unary_f16(23, a),
+                _ => self.unary_f16(21, a),
+            };
+            return half_result(self, r);
+        }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
@@ -13138,12 +13203,15 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a packed integer operation");
         }
         let c = self.cur;
-        // Keep `v_pk_fma_f16` on the two-rounding f32 path alongside scalar
-        // `fma`/`fmac`/`mad`/`mac`; only bit-exact `add_f16` / `mul_f16` use native half.
+        // Lower packed f16 ops natively in SM 6.2 `half`: bit-exact add/mul always;
+        // fma/max/min when the corresponding `host_float_bits` fast-path is active
+        // (eliminating up to 6x f16->f32 + 2x f32->f16 per VOP3P instruction).
         let native_f16 = float
             && host_uses_native_f16()
             && self.mode16 != Some(3)
-            && matches!(op, "add_f16" | "mul_f16");
+            && (matches!(op, "add_f16" | "mul_f16")
+                || (host_float_bits() & 2 != 0 && op == "fma_f16")
+                || (host_float_bits() & 1 != 0 && matches!(op, "max_f16" | "min_f16")));
         if native_f16 {
             let mut halves = Vec::new();
             for high in [false, true] {
@@ -13160,7 +13228,11 @@ impl<'a> Lower<'a> {
                 }
                 let mut r = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
-                    _ => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+                    "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+                    "fma_f16" => self.tertiary_f16(46, xs[0], xs[1], xs[2]),
+                    "max_f16" => self.binary_f16(35, xs[0], xs[1]),
+                    "min_f16" => self.binary_f16(36, xs[0], xs[1]),
+                    _ => unreachable!(),
                 };
                 if v.clamp {
                     r = self.unary_f16(7, r);
@@ -13362,8 +13434,12 @@ impl<'a> Lower<'a> {
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let w = m31(self, w);
-                self.bfe(a, off, w, name == "v_bfe_i32")
+                // DXIL `Ubfe` (52) / `Ibfe` (51) take `(width, offset, value)`,
+                // mask both `width` and `offset` to 5 bits (matching RDNA2
+                // `v_bfe_*`), return 0 when `width == 0`, and match `offset +
+                // width > 32` bit-for-bit (zero-fill / sign-extend from bit 31).
+                let op = if name == "v_bfe_i32" { 51 } else { 52 };
+                self.s.op(c, "tertiary.i32", Attr::ReadNone, self.s.t.i32, op, &[w, off, a])
             }
             "v_bfi_b32" => {
                 let (m, a, b) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
@@ -17892,6 +17968,64 @@ mod int_image_load_tests {
         assert_eq!(fpexts, 0, "v_pk_mul_f16 should stay in native half");
         assert_eq!(fptruncs, 0, "v_pk_mul_f16 should stay in native half");
         assert_eq!(muls, 2, "v_pk_mul_f16 should emit two native half muls");
+    }
+
+    #[test]
+    fn native_f16_lowers_fma_pk_fma_med3_and_transcendentals_under_host_float() {
+        let prev_fb = super::TEST_HOST_FLOAT_BITS.replace(Some(0b111));
+        let prev_nv = super::TEST_HOST_NVIDIA.replace(Some(true));
+
+        let scalar_fma = vop3_omod(0x34b, 0, 256 + 1, 256 + 2, 256 + 3, 0);
+        let dxil_fma = with_native_f16(true, || emit_image_load_cs(&scalar_fma));
+        let dxil_fmac = with_native_f16(true, || emit_image_load_cs(&[vop2(0x36, 0, 2, 256 + 1)]));
+        let pk_fma = vop3p(0x00e, 0, 256 + 1, 256 + 2, 256 + 3);
+        let dxil_pk_fma = with_native_f16(true, || emit_image_load_cs(&pk_fma));
+        let pk_max = vop3p(0x012, 0, 256 + 1, 256 + 2, 0);
+        let dxil_pk_max = with_native_f16(true, || emit_image_load_cs(&pk_max));
+        let med3_f16 = vop3_omod(0x357, 0, 256 + 1, 256 + 2, 256 + 3, 0);
+        let dxil_med3 = with_native_f16(true, || emit_image_load_cs(&med3_f16));
+        let dxil_sqrt = with_native_f16(true, || emit_image_load_cs(&[vop1(0x055, 0, 256 + 1)]));
+        let dxil_rcp = with_native_f16(true, || emit_image_load_cs(&[vop1(0x054, 0, 256 + 1)]));
+
+        super::TEST_HOST_FLOAT_BITS.set(prev_fb);
+        super::TEST_HOST_NVIDIA.set(prev_nv);
+
+        for (label, dxil, want) in [
+            ("v_fma_f16", &dxil_fma, "dx.op.tertiary.f16"),
+            ("v_fmac_f16", &dxil_fmac, "dx.op.tertiary.f16"),
+            ("v_pk_fma_f16", &dxil_pk_fma, "dx.op.tertiary.f16"),
+            ("v_pk_max_f16", &dxil_pk_max, "dx.op.binary.f16"),
+            ("v_med3_f16", &dxil_med3, "dx.op.binary.f16"),
+            ("v_sqrt_f16", &dxil_sqrt, "dx.op.unary.f16"),
+        ] {
+            let names = dxil_names(dxil);
+            let (_, fpexts, fptruncs, _, _) = inspect_f16_ops(dxil);
+            assert!(names.iter().any(|n| n == want), "{label}: expected {want} in {names:?}");
+            assert_eq!((fpexts, fptruncs), (0, 0), "{label}: must stay in native half");
+        }
+        let (_, fpexts_rcp, fptruncs_rcp, _, _) = inspect_f16_ops(&dxil_rcp);
+        assert_eq!((fpexts_rcp, fptruncs_rcp), (0, 0), "v_rcp_f16 must stay in native half");
+    }
+
+    #[test]
+    fn v_bfe_lowers_to_dxil_ubfe_and_ibfe() {
+        let plain = emit_image_load_cs(&[vop1(0x001, 0, 256 + 1)]);
+        let u_body = vop3(0x148, 0, 256 + 1, 256 + 2, 256 + 3);
+        let i_body = vop3(0x149, 0, 256 + 1, 256 + 2, 256 + 3);
+        let dxil_u = emit_image_load_cs(&u_body);
+        let dxil_i = emit_image_load_cs(&i_body);
+        assert!(dxil_names(&dxil_u).iter().any(|n| n == "dx.op.tertiary.i32"));
+        assert!(dxil_names(&dxil_i).iter().any(|n| n == "dx.op.tertiary.i32"));
+        assert_eq!(
+            dxil_binops(&dxil_u, 8),
+            dxil_binops(&plain, 8),
+            "v_bfe_u32 should not add lshr/mask sequence"
+        );
+        assert_eq!(
+            dxil_binops(&dxil_i, 9),
+            dxil_binops(&plain, 9),
+            "v_bfe_i32 should not add ashr/sext sequence"
+        );
     }
 
     #[test]
