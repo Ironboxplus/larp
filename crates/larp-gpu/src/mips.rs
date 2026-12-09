@@ -2724,7 +2724,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             // SAFETY: the cloned resource keeps the mapping alive even if
             // the handle is sent or released. The footprints name an
             // immutable upload cut; the drain can read it concurrently.
-            let bytes = unsafe { tight(base, &plan.parts, plan.rows, plan.row_bytes) };
+            let bytes = unsafe { tight_upload(base, &plan.parts, plan.rows, plan.row_bytes) };
             drop(buffer);
             add(IMAGES_UPLOAD, 1);
             return Some(plan.image(bytes));
@@ -2885,6 +2885,71 @@ fn upload_footprints(
 /// # Safety
 /// `base` holds every footprint.
 unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)], rows: u32, row_bytes: u32) -> Vec<u8> {
+    // SAFETY: the caller's footprints.
+    unsafe { tight_rows(base, parts, rows, row_bytes, Vec::extend_from_slice) }
+}
+
+/// Packs unsent rows directly from the write-combined UPLOAD mapping.
+///
+/// # Safety
+/// `base` holds every footprint as in [`tight`].
+unsafe fn tight_upload(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Vec<u8> {
+    #[cfg(target_arch = "x86_64")]
+    if row_bytes >= 32
+        && std::arch::is_x86_feature_detected!("avx2")
+        && parts.iter().all(|(_, f)| {
+            base.wrapping_add(f.Offset as usize).addr().is_multiple_of(32) && f.Footprint.RowPitch.is_multiple_of(32)
+        })
+    {
+        // SAFETY: AVX2 is available and each row starts at a 32-byte boundary.
+        return unsafe { tight_upload_avx2(base, parts, rows, row_bytes) };
+    }
+    // SAFETY: the caller's footprints.
+    unsafe { tight(base, parts, rows, row_bytes) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn tight_upload_avx2(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Vec<u8> {
+    use std::arch::x86_64::{_mm_mfence, _mm256_storeu_si256, _mm256_stream_load_si256};
+    // SAFETY: the caller supplies live, aligned rows. Reserve the current row before
+    // writing it; each complete vector and the scalar tail stay within the row.
+    unsafe {
+        let out = tight_rows(base, parts, rows, row_bytes, |out, from| {
+            let n = from.len();
+            let end = n - n % 32;
+            let src = from.as_ptr();
+            out.reserve(n);
+            let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+            for at in (0..end).step_by(32) {
+                _mm256_storeu_si256(dst.add(at).cast(), _mm256_stream_load_si256(src.add(at).cast()));
+            }
+            std::ptr::copy_nonoverlapping(src.add(end), dst.add(end), n - end);
+            out.set_len(out.len() + n);
+        });
+        _mm_mfence();
+        out
+    }
+}
+
+/// As in [`tight`]; `append` writes one row of exactly `from.len()` bytes.
+unsafe fn tight_rows(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+    mut append: impl FnMut(&mut Vec<u8>, &[u8]),
+) -> Vec<u8> {
     let (rows, row_bytes) = (rows as usize, row_bytes as usize);
     let mut out = Vec::with_capacity(parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum());
     for (_, f) in parts {
@@ -2892,7 +2957,7 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
         for row in 0..f.Footprint.Depth as usize * rows {
             // SAFETY: the caller's.
             let from = unsafe { std::slice::from_raw_parts(base.add(f.Offset as usize + row * pitch), row_bytes) };
-            out.extend_from_slice(from);
+            append(&mut out, from);
         }
     }
     out
@@ -2917,6 +2982,35 @@ mod upload_image_tests {
         let image = unsafe { tight(mapped.as_ptr(), &level, 2, 2) };
         assert_eq!(image, [11, 12, 13, 14, 21, 22, 23, 24]);
         assert_eq!(upload_footprints(&mut level, &copies[..1]), Err(2));
+    }
+}
+
+#[cfg(test)]
+mod upload_row_tests {
+    use super::*;
+
+    #[test]
+    fn upload_rows_keep_slice_order_and_exclude_padding() {
+        #[repr(align(32))]
+        struct Mapped([u8; 512]);
+        let mapped = Mapped(std::array::from_fn(|i| (i ^ (i >> 4)) as u8));
+        for (offset, pitch) in [(32, 64), (33, 64), (32, 65)] {
+            let footprint = |at| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: at as u64,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT { RowPitch: pitch as u32, Depth: 2, ..Default::default() },
+                ..Default::default()
+            };
+            let parts = [(5, footprint(256 + offset)), (1, footprint(offset))];
+            for width in [31, 32, 49] {
+                // SAFETY: both footprints hold two rows wholly inside the mapping.
+                let got = unsafe { tight_upload(mapped.0.as_ptr(), &parts, 1, width as u32) };
+                let expected: Vec<_> = [256 + offset, 256 + offset + pitch, offset, offset + pitch]
+                    .into_iter()
+                    .flat_map(|at| mapped.0[at..at + width].iter().copied())
+                    .collect();
+                assert_eq!(got, expected, "offset={offset}, pitch={pitch}, width={width}");
+            }
+        }
     }
 }
 
