@@ -423,7 +423,53 @@ pub(crate) struct Global {
 /// title's mappings becomes: everything before, everything after.
 pub(crate) const FULL: Global = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] };
 
+fn sync_covers(sup: u32, sub: u32) -> bool {
+    (sup & SYNC_ALL) != 0 || (sub & !sup) == 0
+}
+
+fn access_covers(sup: u32, sub: u32) -> bool {
+    sup == ACCESS_COMMON || (sub != ACCESS_COMMON && (sub & !sup) == 0)
+}
+
+fn merge_access(a: u32, b: u32) -> u32 {
+    if a == ACCESS_COMMON || b == ACCESS_COMMON {
+        ACCESS_COMMON
+    } else {
+        a | b
+    }
+}
+
+fn normalize_sync(sync: u32) -> u32 {
+    if sync & SYNC_ALL != 0 { SYNC_ALL } else { sync }
+}
+
 impl Global {
+    /// Whether `self` guarantees at least every ordering and cache
+    /// flush/invalidation that `other` does when both are emitted in the same
+    /// `Barrier` call.
+    fn covers(&self, other: &Global) -> bool {
+        sync_covers(self.sync[0], other.sync[0])
+            && sync_covers(self.sync[1], other.sync[1])
+            && access_covers(self.access[0], other.access[0])
+            && access_covers(self.access[1], other.access[1])
+    }
+
+    /// Merges two global barriers that share identical sync scopes when their
+    /// combined access pair stays valid for D3D12 (`global_takes`).
+    fn merge_same_sync(self, other: Global) -> Option<Global> {
+        if self.sync != other.sync {
+            return None;
+        }
+        let merged = Global {
+            sync: self.sync,
+            access: [
+                merge_access(self.access[0], other.access[0]),
+                merge_access(self.access[1], other.access[1]),
+            ],
+        };
+        merged.global_takes().then_some(merged)
+    }
+
     /// Whether what follows it reads indirect arguments behind it: SyncAfter
     /// covers execute-indirect and AccessAfter names indirect arguments or
     /// any access (the test vkd3d-proton makes,
@@ -746,6 +792,54 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    /// Coalesces redundant global barriers within one `Barrier` call: drops
+    /// entries subsumed by a broader entry and merges same-sync entries whose
+    /// combined access pair stays valid for D3D12 (`Global::global_takes`).
+    fn coalesce_globals(&mut self) {
+        if self.kept.len() <= 1 {
+            if let Some(g) = self.kept.first_mut() {
+                g.sync = [normalize_sync(g.sync[0]), normalize_sync(g.sync[1])];
+            }
+            return;
+        }
+        let mut out_len = 0usize;
+        for i in 0..self.kept.len() {
+            let mut g = self.kept[i];
+            g.sync = [normalize_sync(g.sync[0]), normalize_sync(g.sync[1])];
+            if self.kept[..out_len].iter().any(|existing| existing.covers(&g)) {
+                continue;
+            }
+            let mut pivot_idx = None;
+            for j in 0..out_len {
+                if let Some(merged) = self.kept[j].merge_same_sync(g) {
+                    self.kept[j] = merged;
+                    pivot_idx = Some(j);
+                    break;
+                }
+            }
+            let pivot_idx = match pivot_idx {
+                Some(j) => j,
+                None => {
+                    self.kept[out_len] = g;
+                    let idx = out_len;
+                    out_len += 1;
+                    idx
+                }
+            };
+            let pivot = self.kept[pivot_idx];
+            let mut w = 0usize;
+            for r in 0..out_len {
+                if r != pivot_idx && pivot.covers(&self.kept[r]) {
+                    continue;
+                }
+                self.kept[w] = self.kept[r];
+                w += 1;
+            }
+            out_len = w;
+        }
+        self.kept.truncate(out_len);
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -1035,6 +1129,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.coalesce_globals();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1657,5 +1752,77 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn coalesce_globals_dedups_merges_and_preserves_validity() {
+        // Repeated identical buffer barriers collapse to a single global barrier.
+        let mut r = Read::default();
+        let uav = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        };
+        for _ in 0..8 {
+            r.keep(uav);
+        }
+        r.coalesce_globals();
+        assert_eq!(r.kept, vec![uav]);
+
+        // Same-sync barriers with compatible accesses merge via bitwise OR.
+        let mut r = Read::default();
+        let a = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let b = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        };
+        r.keep(a);
+        r.keep(b);
+        r.coalesce_globals();
+        assert_eq!(
+            r.kept,
+            vec![Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_INDIRECT_ARGUMENT],
+            }]
+        );
+        assert!(r.kept[0].global_takes());
+
+        // Same-sync barriers whose union would violate D3D12 global_takes stay separate.
+        let mut r = Read::default();
+        let ds = Global {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE],
+        };
+        let srv = Global {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+        };
+        r.keep(ds);
+        r.keep(srv);
+        r.coalesce_globals();
+        assert_eq!(r.kept.len(), 2);
+        assert!(r.kept.iter().all(Global::global_takes));
+
+        // FULL subsumes narrower barriers regardless of order.
+        let mut r = Read::default();
+        r.keep(uav);
+        r.keep(FULL);
+        r.keep(a);
+        r.coalesce_globals();
+        assert_eq!(r.kept, vec![FULL]);
+
+        // Distinct sync scopes are never widened into SYNC_ALL.
+        let mut r = Read::default();
+        let copy = Global {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+        };
+        r.keep(uav);
+        r.keep(copy);
+        r.coalesce_globals();
+        assert_eq!(r.kept, vec![uav, copy]);
     }
 }
