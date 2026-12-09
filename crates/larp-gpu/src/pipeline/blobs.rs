@@ -42,7 +42,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -824,14 +824,22 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     };
     // Drop `store.pending` before sending onto the bounded channel so the
     // writer thread can never deadlock acquiring `store.pending` in `forget`.
+    // Foreground `in_play` title threads use non-blocking `try_send` so a
+    // saturated disk writer never causes a priority-inversion frame stall.
     let job_blob = blob.clone();
-    if !send(Job::Entry {
+    let job = Job::Entry {
         dir,
         pending: store.pending.clone(),
         name: name.to_owned(),
         blob: job_blob,
         replace,
-    }) {
+    };
+    let queued = if IN_PLAY_NOW.with(std::cell::Cell::get) {
+        try_send(job)
+    } else {
+        send(job)
+    };
+    if !queued {
         let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
         if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, &blob)) {
             pending.remove(name);
@@ -860,6 +868,11 @@ fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
 
+/// Set by `save_soon()` when the bounded writer channel is full so the writer
+/// thread flushes `created` right after draining its next entry without ever
+/// blocking the host sweep thread or starving under sustained preload.
+static CREATED_PENDING: AtomicBool = AtomicBool::new(false);
+
 /// Maximum entries queued ahead of the background blob writer before
 /// producers block for backpressure, preventing unbounded RAM spikes during
 /// large pipeline loads or preloads.
@@ -885,8 +898,13 @@ fn writer_sender() -> Option<SyncSender<Job>> {
                     Job::Entry { dir, pending, name, blob, replace } => {
                         write(&dir, &name, &blob, replace);
                         forget(&pending, &name, &blob);
+                        if CREATED_PENDING.swap(false, Relaxed) {
+                            save_created();
+                            say("a save of the list");
+                        }
                     }
                     Job::Created => {
+                        CREATED_PENDING.store(false, Relaxed);
                         save_created();
                         say("a save of the list");
                     }
@@ -966,9 +984,14 @@ pub(crate) fn save_soon() {
     if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
         return;
     }
-    if try_send(Job::Created) {
-        LAST.store(now, Relaxed);
-        WRITTEN.store(written, Relaxed);
+    LAST.store(now, Relaxed);
+    WRITTEN.store(written, Relaxed);
+    if !try_send(Job::Created) {
+        CREATED_PENDING.store(true, Relaxed);
+        // Re-check in case the queue drained just before we set the flag.
+        if try_send(Job::Created) {
+            CREATED_PENDING.store(false, Relaxed);
+        }
     }
 }
 

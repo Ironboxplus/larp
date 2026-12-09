@@ -81,8 +81,9 @@
 //! the frame dump's ops file, and the diagnostics report counts them.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
+    D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -188,6 +189,76 @@ const _: () = assert!(size_of::<TextureRecord>() == 64);
 const _: () = assert!(size_of::<Global>() == size_of::<D3D12_GLOBAL_BARRIER>());
 const _: () = assert!(size_of::<Texture>() == size_of::<D3D12_TEXTURE_BARRIER>());
 const _: () = assert!(size_of::<Texture>() == size_of::<TextureRecord>());
+const _: () = assert!(size_of::<BufferBarrier>() == size_of::<D3D12_BUFFER_BARRIER>());
+
+/// A whole-buffer enhanced barrier (`D3D12_BUFFER_BARRIER`'s layout): sync and
+/// access before and after, the borrowed buffer pointer (the caller holds it
+/// live across the `Barrier` call), and the whole-buffer range `(0, u64::MAX)`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct BufferBarrier {
+    pub(crate) sync: [u32; 2],
+    pub(crate) access: [u32; 2],
+    resource: *mut core::ffi::c_void,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+}
+
+/// Builds a whole-buffer enhanced barrier for `resource`. The caller must keep
+/// `resource` alive until `record_buffers` / `record_buffers7` has returned.
+pub(crate) fn buffer_barrier(resource: &ID3D12Resource, sync: [u32; 2], access: [u32; 2]) -> BufferBarrier {
+    BufferBarrier {
+        sync,
+        access,
+        resource: resource.as_raw(),
+        offset: 0,
+        size: u64::MAX,
+    }
+}
+
+/// Appends a whole-buffer enhanced barrier for `resource` unless its raw COM
+/// pointer is already present in `seen`.
+pub(crate) fn push_unique_buffer_barrier(
+    seen: &mut Vec<*mut core::ffi::c_void>,
+    barriers: &mut Vec<BufferBarrier>,
+    resource: &ID3D12Resource,
+    sync: [u32; 2],
+    access: [u32; 2],
+) {
+    let raw = resource.as_raw();
+    if !seen.contains(&raw) {
+        seen.push(raw);
+        barriers.push(buffer_barrier(resource, sync, access));
+    }
+}
+
+/// Records `barriers` as one enhanced `D3D12_BARRIER_TYPE_BUFFER` group on
+/// `list7` (no-op when empty).
+pub(crate) fn record_buffers7(list7: &ID3D12GraphicsCommandList7, barriers: &[BufferBarrier]) {
+    if barriers.is_empty() {
+        return;
+    }
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: barriers.as_ptr().cast() },
+    };
+    // SAFETY: an open list; `BufferBarrier` matches `D3D12_BUFFER_BARRIER`'s
+    // layout and the caller holds every borrowed buffer alive across the call.
+    unsafe { list7.Barrier(&[group]) };
+}
+
+/// Records `barriers` as one enhanced `D3D12_BARRIER_TYPE_BUFFER` group on
+/// `list` (no-op when empty).
+pub(crate) fn record_buffers(list: &ID3D12GraphicsCommandList, barriers: &[BufferBarrier]) {
+    if barriers.is_empty() {
+        return;
+    }
+    match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => record_buffers7(&list7, barriers),
+        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    }
+}
 
 /// A texture barrier on a host texture (`D3D12_TEXTURE_BARRIER`'s layout):
 /// sync, access and layout before and after, the texture (borrowed: whoever
@@ -492,13 +563,18 @@ impl Global {
     /// alone, and NO_ACCESS is no global barrier's.
     fn global_takes(&self) -> bool {
         let [before, after] = self.access;
-        if before == ACCESS_COMMON || after == ACCESS_COMMON {
-            return after == ACCESS_COMMON && before != ACCESS_NO_ACCESS;
-        }
         if before == ACCESS_NO_ACCESS || after == ACCESS_NO_ACCESS {
             return false;
         }
-        let textures = (before | after) & LAYOUTS.iter().fold(0, |all, l| all | l);
+        if before == ACCESS_COMMON {
+            return after == ACCESS_COMMON;
+        }
+        let all_texture_bits = LAYOUTS.iter().fold(0, |all, l| all | l);
+        let textures = if after == ACCESS_COMMON {
+            before & all_texture_bits
+        } else {
+            (before | after) & all_texture_bits
+        };
         LAYOUTS.iter().any(|layout| textures & !layout == 0)
     }
 
@@ -742,7 +818,6 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     }
     #[cfg(feature = "diagnostics")]
     {
-        stats::add(stats::PASSED, read.kept.len() as u64);
         stats::add(stats::DROPPED_BEFORE, u64::from(read.dropped[0]));
         stats::add(stats::DROPPED_AFTER, u64::from(read.dropped[1]));
         stats::add(stats::CALLS, 1);
@@ -1130,6 +1205,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.widen();
         read.host_access();
         read.coalesce_globals();
+        #[cfg(feature = "diagnostics")]
+        stats::add(stats::PASSED, read.kept.len() as u64);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1813,6 +1890,34 @@ mod tests {
         r.keep(a);
         r.coalesce_globals();
         assert_eq!(r.kept, vec![FULL]);
+
+        // Same-sync barriers whose union would violate D3D12 global_takes stay separate,
+        // including when `after == ACCESS_COMMON` (e.g. depth-twin DSV write + buffer UAV).
+        let mut r = Read::default();
+        let ds_common = Global {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON],
+        };
+        let uav_common = Global {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+        };
+        assert!(ds_common.global_takes());
+        assert!(uav_common.global_takes());
+        assert!(
+            !(Global {
+                sync: [SYNC_ALL, SYNC_ALL],
+                access: [ACCESS_DEPTH_STENCIL_WRITE | ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+            })
+            .global_takes()
+        );
+        // CopyAfter's `COPY_SOURCE | COPY_DEST -> COMMON` remains valid (both fit LAYOUTS[0]).
+        assert!(Wait::CopyAfter.global().global_takes());
+        r.keep(ds_common);
+        r.keep(uav_common);
+        r.coalesce_globals();
+        assert_eq!(r.kept.len(), 2);
+        assert!(r.kept.iter().all(Global::global_takes));
 
         // Distinct sync scopes are never widened into SYNC_ALL.
         let mut r = Read::default();

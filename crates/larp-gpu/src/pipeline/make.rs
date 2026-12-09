@@ -455,11 +455,26 @@ fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
 }
 
-/// Whether GPU VRAM usage has reached the card's target budget, so retaining
-/// additional drawn/quad/world-load pipelines risks spilling into shared RAM
-/// even when a large Windows pagefile still reports ample commit headroom.
-fn drawn_vram_pressure(used_bytes: u64, budget_bytes: u64, target_bytes: u64) -> bool {
-    budget_bytes > 0 && used_bytes >= target_bytes
+/// Hysteresis transition for the VRAM retention guard: pauses extra pipeline
+/// retention when VRAM reaches `target_bytes`, and automatically resumes once
+/// trimming/eviction brings VRAM back to or below `resume_bytes` (`place_limit`),
+/// preventing a single transient spike from permanently disabling quad mask
+/// variants or drawn-pipeline retention.
+fn next_drawn_vram_low(
+    currently_low: bool,
+    used_bytes: u64,
+    budget_bytes: u64,
+    target_bytes: u64,
+    resume_bytes: u64,
+) -> bool {
+    if budget_bytes == 0 {
+        return false;
+    }
+    if currently_low {
+        used_bytes > resume_bytes
+    } else {
+        used_bytes >= target_bytes
+    }
 }
 
 fn drawn_retention_paused() -> bool {
@@ -467,21 +482,32 @@ fn drawn_retention_paused() -> bool {
 }
 
 fn refresh_drawn_vram_guard() {
-    if DRAWN_VRAM_LOW.load(Ordering::Relaxed) {
+    let Some(f) = crate::cardmem::figures() else {
+        return;
+    };
+    let prev = DRAWN_VRAM_LOW.load(Ordering::Relaxed);
+    let next = next_drawn_vram_low(prev, f.used, f.budget, f.target(), f.place_limit());
+    if next == prev {
         return;
     }
-    if let Some(f) = crate::cardmem::figures()
-        && drawn_vram_pressure(f.used, f.budget, f.target())
-    {
-        DRAWN_VRAM_LOW.store(true, Ordering::Relaxed);
+    DRAWN_VRAM_LOW.store(next, Ordering::Relaxed);
+    if next {
         if !DRAWN_VRAM_WARNED.swap(true, Ordering::Relaxed) {
             tracing::warn!(
                 used_mib = f.used >> 20,
                 target_mib = f.target() >> 20,
+                resume_mib = f.place_limit() >> 20,
                 budget_mib = f.budget >> 20,
-                "pipelines: GPU VRAM usage reached card target; pausing drawn-pipeline and quad mask variant retention to avoid shared-memory spill"
+                "pipelines: GPU VRAM usage reached card target; temporarily pausing drawn-pipeline and quad mask variant retention until usage drops below place limit"
             );
         }
+    } else {
+        tracing::info!(
+            used_mib = f.used >> 20,
+            resume_mib = f.place_limit() >> 20,
+            budget_mib = f.budget >> 20,
+            "pipelines: GPU VRAM headroom recovered; resuming drawn-pipeline and quad mask variant retention"
+        );
     }
 }
 
@@ -1683,11 +1709,11 @@ fn progress() {
         let mut commit_warning_active = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
-                && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
-            {
+            if last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL {
                 last_commit_sample = Instant::now();
-                if let Some(commit) = SystemCommit::sample() {
+                if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
+                    && let Some(commit) = SystemCommit::sample()
+                {
                     if keep_graphics_pipelines() {
                         let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
                         if low && !commit_warning_active {
@@ -1699,9 +1725,10 @@ fn progress() {
                         refresh_drawn_commit_guard();
                     }
                 }
-                if keep_drawn_pipelines_enabled() {
-                    refresh_drawn_vram_guard();
-                }
+                // Always refresh the VRAM hysteresis guard because it also governs
+                // quad mask variants and `LARP_KEEP_WORLD_LOAD` even when drawn
+                // pipeline retention is disabled.
+                refresh_drawn_vram_guard();
             }
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
@@ -2935,13 +2962,20 @@ mod tests {
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
 
-        // VRAM pressure guard triggers at or above cardmem target and fails open on zero budget.
+        // VRAM pressure guard uses hysteresis: pauses at `target`, holds across
+        // `(resume, target)`, resumes at or below `resume`, and fails open on zero budget.
         let budget = 7188u64 << 20;
         let target = 6739u64 << 20;
-        assert!(!drawn_vram_pressure(target - 1, budget, target));
-        assert!(drawn_vram_pressure(target, budget, target));
-        assert!(drawn_vram_pressure(budget, budget, target));
-        assert!(!drawn_vram_pressure(target, 0, target));
+        let resume = 6290u64 << 20;
+        assert!(!next_drawn_vram_low(false, target - 1, budget, target, resume));
+        assert!(next_drawn_vram_low(false, target, budget, target, resume));
+        assert!(next_drawn_vram_low(false, budget, budget, target, resume));
+        assert!(next_drawn_vram_low(true, target - 1, budget, target, resume));
+        assert!(next_drawn_vram_low(true, resume + 1, budget, target, resume));
+        assert!(!next_drawn_vram_low(true, resume, budget, target, resume));
+        assert!(!next_drawn_vram_low(true, 0, budget, target, resume));
+        assert!(!next_drawn_vram_low(false, target, 0, target, resume));
+        assert!(!next_drawn_vram_low(true, target, 0, target, resume));
     }
 
     #[test]

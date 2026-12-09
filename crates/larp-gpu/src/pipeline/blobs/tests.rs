@@ -546,4 +546,39 @@ fn bounded_writer_queue_cap_and_pending_cleanup_avoid_deadlock() {
     COUNTS.queue.fetch_add(1, Relaxed);
     forget(&store.pending, PSO, &second);
     assert!(!store.pending.lock().unwrap().contains_key(PSO));
+
+    // Verify lock-free backpressure pattern: producer fills a capacity-1 channel
+    // after dropping `pending`, consumer acquires `pending` inside `forget`, and
+    // a concurrent `try_send` returns immediately without deadlocking.
+    let (tx, rx) = sync_channel::<(String, Arc<[u8]>)>(1);
+    let pending = store.pending.clone();
+    let b1: Arc<[u8]> = Arc::from(BLOB_A);
+    let b2: Arc<[u8]> = Arc::from(BLOB_B);
+    {
+        let mut p = pending.lock().unwrap();
+        p.insert("k1".to_owned(), b1.clone());
+    }
+    COUNTS.queue.fetch_add(1, Relaxed);
+    assert!(tx.try_send(("k1".to_owned(), b1.clone())).is_ok());
+    // Queue is full: non-blocking in_play path must fail immediately without stalling.
+    assert!(tx.try_send(("k2".to_owned(), b2.clone())).is_err());
+    // Blocking background producer releases `pending` first so consumer can call `forget`
+    // without AB-BA deadlock.
+    let pending_prod = pending.clone();
+    let tx_prod = tx.clone();
+    let b2_prod = b2.clone();
+    let producer = std::thread::spawn(move || {
+        {
+            let mut p = pending_prod.lock().unwrap();
+            p.insert("k2".to_owned(), b2_prod.clone());
+        }
+        COUNTS.queue.fetch_add(1, Relaxed);
+        tx_prod.send(("k2".to_owned(), b2_prod)).unwrap();
+    });
+    let (k1, v1) = rx.recv().unwrap();
+    forget(&pending, &k1, &v1);
+    producer.join().unwrap();
+    let (k2, v2) = rx.recv().unwrap();
+    forget(&pending, &k2, &v2);
+    assert!(pending.lock().unwrap().is_empty());
 }

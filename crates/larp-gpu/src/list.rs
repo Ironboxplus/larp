@@ -1098,11 +1098,12 @@ const KNOWN_READ_ONLY_STATES: u32 = 0x1 // VERTEX_AND_CONSTANT_BUFFER
     | 0x0100_0000; // SHADING_RATE_SOURCE
 
 /// Whether a legacy barrier `b` naming a title buffer requires a fallback
-/// global UAV barrier on the host.
+/// global UAV barrier on the host. Aliasing barriers (`kind == 1`) on buffers
+/// must keep synchronization because `<10 GB` `poolheap` shares physical heap
+/// ranges across aliased title buffers and `host_barrier` only maps textures.
 fn buffer_barrier_needs_uav(b: &Barrier) -> bool {
     const BEGIN_ONLY: u32 = 1;
     match b.kind {
-        1 => false,
         0 => {
             if b.flags & BEGIN_ONLY != 0 {
                 return false;
@@ -3296,8 +3297,9 @@ mod pix_table_tests {
         assert!(buffer_barrier_needs_uav(&transition(0, NON_PIXEL_SRV, 0)));
         assert!(buffer_barrier_needs_uav(&transition(0, 0x8000_0000, NON_PIXEL_SRV)));
 
-        // Aliasing never needs a UAV barrier; explicit UAV always does.
-        assert!(!buffer_barrier_needs_uav(&Barrier { kind: 1, flags: 0, first: std::ptr::dangling(), second: 0, last: 0 }));
+        // Aliasing (kind 1) and explicit UAV (kind 2) on buffers both keep synchronization
+        // (poolheap aliases overlapping title buffers in shared physical heaps on <10 GB GPUs).
+        assert!(buffer_barrier_needs_uav(&Barrier { kind: 1, flags: 0, first: std::ptr::dangling(), second: 0, last: 0 }));
         assert!(buffer_barrier_needs_uav(&Barrier { kind: 2, flags: 0, first: std::ptr::dangling(), second: 0, last: 0 }));
     }
 }

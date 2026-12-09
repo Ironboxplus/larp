@@ -72,14 +72,19 @@ fn block_size_for(low_vram: bool) -> u64 {
     if low_vram { BLOCK_LOW_VRAM } else { BLOCK }
 }
 
-static BLOCK_SIZE: OnceLock<u64> = OnceLock::new();
-
+/// Effective streamed-texture heap block size: follows the live allocator once
+/// created, or `cardmem::share_pool()` before creation (never latches early on
+/// a transient `figures() == None`).
 pub(crate) fn block_size() -> u64 {
-    *BLOCK_SIZE.get_or_init(|| block_size_for(crate::cardmem::share_pool()))
+    ALLOCATOR
+        .get()
+        .and_then(|a| a.as_ref())
+        .map_or_else(|| block_size_for(crate::cardmem::share_pool()), |a| a.1)
 }
 
-/// The allocator and its pools (the shim's `Heaps`), kept for the run.
-struct Allocator(*mut c_void);
+/// The allocator and its pools (the shim's `Heaps`), plus the block size it
+/// was created with, kept for the run.
+struct Allocator(*mut c_void, u64);
 // SAFETY: D3D12 Memory Allocator's allocator is made for use from any
 // thread (its own locks).
 unsafe impl Send for Allocator {}
@@ -91,6 +96,7 @@ static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
+            let block = block_size_for(crate::cardmem::share_pool());
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
             let made = unsafe {
@@ -98,9 +104,8 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    let block = block_size();
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
-                    Ok(Allocator(allocator))
+                    Ok(Allocator(allocator, block))
                 })()
             };
             match made {
@@ -108,7 +113,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        block_size() >> 20
+                        allocator.1 >> 20
                     );
                     Some(allocator)
                 }
