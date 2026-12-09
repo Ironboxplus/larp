@@ -3638,7 +3638,16 @@ impl State {
     fn user_value(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {
         match (self.roots_ref(compute).get(usize::from(slot)), root) {
             (Some(Root::Table(handle)), RootType::Table) => match self.heap_of(*handle) {
-                Some(heap) => (handle - heap.start) as u32,
+                Some(heap) => {
+                    let byte_off = (handle - heap.start) as u32;
+                    // Host no-wrap invariant relied on by `larp-shader`'s pre-shifted
+                    // `RootType::Table` base offset (`total <= 0x0100_0000`).
+                    debug_assert!(
+                        byte_off <= u32::MAX - 0x0100_0000,
+                        "descriptor table byte offset {byte_off:#x} risks u32 wrap with 16 MiB static table offset"
+                    );
+                    byte_off
+                }
                 None => {
                     once!(
                         handle = format_args!("{handle:#x}"),
@@ -6464,7 +6473,16 @@ impl State {
             }
         };
         if !lone {
-            made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
+            made.extend(starts.iter().map(|p| {
+                let byte_off = (p.offset * 8) as u32;
+                // Host no-wrap invariant relied on by `larp-shader`'s pre-shifted
+                // `RootType::Table` base offset (`total <= 0x0100_0000`).
+                debug_assert!(
+                    byte_off <= u32::MAX - 0x0100_0000,
+                    "staged table byte offset {byte_off:#x} risks u32 wrap with 16 MiB static table offset"
+                );
+                (p.slot, byte_off)
+            }));
         }
         Some(host.gpu_handle(view))
     }

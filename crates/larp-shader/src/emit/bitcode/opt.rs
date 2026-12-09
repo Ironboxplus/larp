@@ -898,6 +898,101 @@ impl Module {
         Some((bits, *x as u64 & mask(bits)))
     }
 
+    #[cfg(test)]
+    pub(crate) fn bin_const_count(&self, target: Bin, rhs: u64) -> usize {
+        self.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| {
+                matches!(
+                    self.insts[i as usize].op,
+                    Op::Bin(op, _, k) if op == target && self.int_k(k).is_some_and(|(_, v)| v == rhs)
+                )
+            })
+            .count()
+    }
+
+    /// Returns `(entry_lshr5_for_base, load_offsets)` for a hoisted entry-block
+    /// `base_byte = (user_data >> 5) << 2` in the post-optimisation IR:
+    /// - `entry_lshr5_for_base`: `1` iff the entry block retains `base_byte = Shl(slot, 2)`
+    ///   fed directly by `slot = LShr(_, 5)` in the entry block.
+    /// - `load_offsets`: sorted, deduplicated constant byte offsets `k` observed on
+    ///   actual `dx.op.rawBufferLoad.*` calls reading `table_handle` (`t<SLOT_TABLES>`)
+    ///   whose byte-offset operand (unwrapping `Shader::op`'s `UMin(..., 0x7fff_ffc0)`
+    ///   bounds clamp) is `base_byte` (`k = 0`) or `Add(base_byte, k)`.
+    #[cfg(test)]
+    pub(crate) fn entry_table_base_stats(
+        &self,
+        base_byte: V,
+        table_handle: Option<V>,
+    ) -> (usize, Vec<u32>) {
+        let V::Inst(base_id) = base_byte else {
+            return (0, Vec::new());
+        };
+        let entry = &self.blocks[0].body;
+        let entry_lshr5 = if entry.contains(&base_id)
+            && let Op::Bin(Bin::Shl, V::Inst(slot_id), k2) = self.insts[base_id as usize].op
+            && self.int_k(k2).is_some_and(|(_, v)| v == 2)
+            && entry.contains(&slot_id)
+            && let Op::Bin(Bin::LShr, _, k5) = self.insts[slot_id as usize].op
+            && self.int_k(k5).is_some_and(|(_, v)| v == 5)
+        {
+            1
+        } else {
+            0
+        };
+        let Some(handle) = table_handle else {
+            return (entry_lshr5, Vec::new());
+        };
+        let mut offsets: Vec<u32> = self
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter_map(|&i| {
+                let Op::Call(f, args) = &self.insts[i as usize].op else {
+                    return None;
+                };
+                if !self.funcs[*f as usize]
+                    .name
+                    .starts_with("dx.op.rawBufferLoad")
+                    || args.get(1) != Some(&handle)
+                {
+                    return None;
+                }
+                let mut byte_arg = *args.get(2)?;
+                // `Shader::op` wraps `rawBufferLoad` byte offsets in
+                // `dx.op.binary.i32(40 /* UMin */, byte, 0x7fff_ffc0)`.
+                if let V::Inst(clamp_id) = byte_arg
+                    && let Op::Call(cf, cargs) = &self.insts[clamp_id as usize].op
+                    && self.funcs[*cf as usize].name == "dx.op.binary.i32"
+                    && cargs.len() == 3
+                    && self.int_k(cargs[0]).is_some_and(|(_, op)| op == 40)
+                    && self.int_k(cargs[2]).is_some_and(|(_, m)| m == 0x7fff_ffc0)
+                {
+                    byte_arg = cargs[1];
+                }
+                if byte_arg == base_byte {
+                    return Some(0);
+                }
+                let V::Inst(add_id) = byte_arg else {
+                    return None;
+                };
+                match self.insts[add_id as usize].op {
+                    Op::Bin(Bin::Add, a, b) if a == base_byte => {
+                        self.int_k(b).map(|(_, v)| v as u32)
+                    }
+                    Op::Bin(Bin::Add, a, b) if b == base_byte => {
+                        self.int_k(a).map(|(_, v)| v as u32)
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        (entry_lshr5, offsets)
+    }
+
     /// The constant `x` of the integer type `ty`, kept sign-extended as
     /// [`Module::i32`] and [`Module::bool`] keep theirs.
     fn k(&mut self, ty: Ty, bits: u32, x: u64) -> V {

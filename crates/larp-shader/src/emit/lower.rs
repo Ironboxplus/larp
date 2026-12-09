@@ -61,6 +61,12 @@ pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
     #[cfg(all(test, windows))]
     pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
+    #[cfg(test)]
+    pub(super) table_lshr5: usize,
+    #[cfg(test)]
+    pub(super) entry_base_lshr5: usize,
+    #[cfg(test)]
+    pub(super) shared_base_offsets: Vec<u32>,
     /// For tests: each user-data `cbufferLoadLegacy` of the lowered IR, before clean-up, as
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
@@ -721,6 +727,9 @@ struct Lower<'a> {
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
+    /// Pre-shifted byte base `((user_data[param] >> 5) << 2)` in `t<SLOT_TABLES>`,
+    /// emitted once in the entry block per `RootType::Table` root parameter.
+    table_byte_bases: HashMap<usize, V>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -3420,6 +3429,7 @@ impl<'a> Lower<'a> {
             strides: HashMap::new(),
             shifts: HashMap::new(),
             constants: HashMap::new(),
+            table_byte_bases: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -4239,6 +4249,34 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        #[cfg(test)]
+        let (table_lshr5, entry_base_lshr5, shared_base_offsets) = {
+            // Run the exact module optimisation pass that `finish()` executes so the
+            // stats below inspect the post-optimisation IR (`finish()` re-running on an
+            // already-optimised module is idempotent).
+            let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+            if passes != 0 {
+                self.s.m.optimise(passes);
+            }
+            let table_handle = self
+                .s
+                .root_srvs
+                .iter()
+                .find(|r| r.0 == super::shader::SLOT_TABLES)
+                .map(|&(_, h)| h);
+            let lshr5 = self.s.m.bin_const_count(Bin::LShr, 5);
+            let (entry_lshr, offs) = self.table_byte_bases.values().fold(
+                (0usize, Vec::new()),
+                |(acc_lshr, mut acc_offs), &base_byte| {
+                    let (lshr, o) = self.s.m.entry_table_base_stats(base_byte, table_handle);
+                    acc_offs.extend(o);
+                    acc_offs.sort_unstable();
+                    acc_offs.dedup();
+                    (acc_lshr + lshr, acc_offs)
+                },
+            );
+            (lshr5, entry_lshr, offs)
+        };
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -4246,6 +4284,12 @@ impl<'a> Lower<'a> {
         Ok(Lowered {
             #[cfg(all(test, windows))]
             typed_buffer_accesses,
+            #[cfg(test)]
+            table_lshr5,
+            #[cfg(test)]
+            entry_base_lshr5,
+            #[cfg(test)]
+            shared_base_offsets,
             #[cfg(test)]
             user_rows,
             wave_size,
@@ -10678,6 +10722,59 @@ impl<'a> Lower<'a> {
         Ok(self.heap_slot(root, at, sampler))
     }
 
+    /// The byte offset of a `RootType::Table` parameter's list in `t<SLOT_TABLES>`,
+    /// computed once in the entry block as `((user_data >> 5) << 2)`.
+    ///
+    /// Bit-exactness proof (no low-bit carry and no 32-bit wrap):
+    /// 1. No low-5-bit carry: the caller guards `(total & 31) == 0`, so `total`'s low
+    ///    5 bits are zero and `user_data + total` cannot carry into bit 5 regardless
+    ///    of `user_data`'s low 5 bits (even for a non-32-byte-aligned value such as `16`).
+    /// 2. No 32-bit wrap (`crates/larp-gpu/src/draw.rs` `LIST_MOST = 1 << 14` at line
+    ///    1417, `stage_lists` at line 5138, single-chunk check at line 5397,
+    ///    `(p.offset * 8) as u32` at line 5404; `crates/larp-gpu/src/host.rs`
+    ///    `SCRATCH_CHUNK = 4 << 20` at line 3788 and chunk placement at lines
+    ///    12451-12480): up to 64 root slots x `LIST_MOST` (16,384) x 4 B fits within
+    ///    `SCRATCH_CHUNK` (4 MiB), so `p.offset < 4 MiB` and `user_data = p.offset * 8
+    ///    < 32 MiB` (and fallback `draw.rs` `user_value` lines 2825, 2827-2836 yields
+    ///    `< 64 MiB` or `0`). Combined with `total <= 0x0100_0000` (16 MiB),
+    ///    `user_data + total < 80 MiB << 2^32`, so `((user_data + total) >> 5) << 2
+    ///    == ((user_data >> 5) << 2) + ((total >> 5) << 2)` holds bit-for-bit.
+    ///
+    /// Dynamic, unaligned (`total & 31 != 0`), sampler, and `> 16 MiB` offsets stay
+    /// on the exact wrapping `heap_slot` path.
+    fn table_byte_base(&mut self, param: usize, u: V) -> V {
+        if let Some(&v) = self.table_byte_bases.get(&param) {
+            return v;
+        }
+        let entry = self.s.entry;
+        let five = self.s.m.i32(5);
+        let two = self.s.m.i32(2);
+        let slot = self.s.m.bin(entry, Bin::LShr, u, five);
+        let base_byte = self.s.m.bin(entry, Bin::Shl, slot, two);
+        self.table_byte_bases.insert(param, base_byte);
+        base_byte
+    }
+
+    /// Reads one host view slot dword from `t<SLOT_TABLES>` at byte offset `byte`.
+    fn load_table_slot(&mut self, byte: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
+        let iu = self.s.m.undef(i32t);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let f = self.s.m.extract(c, r, 0);
+        self.as_int(f)
+    }
+
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
@@ -10692,6 +10789,28 @@ impl<'a> Lower<'a> {
             Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
         };
+        // Fast path relies on the host no-wrap invariant `user_data <= u32::MAX - 0x0100_0000`
+        // (debug-asserted in `larp-gpu::draw`: staged table lists in `stage_lists` stay `< 32 MiB`
+        // within a 4 MiB scratch chunk, and title-heap fallback offsets in `user_value` stay
+        // `< 64 MiB`), so `user_data + total` cannot wrap 32 bits for `total <= 16 MiB`.
+        if root == RootType::Table
+            && !sampler
+            && a.dynamic.is_none()
+            && let Some(total) = a.offset.checked_add(4 * u32::from(first))
+            && (total & 31) == 0
+            && total <= 0x0100_0000
+            && let Val::I32(u) = self.user(a.param, 0)
+        {
+            let base_byte = self.table_byte_base(a.param, u);
+            let byte_off = (total >> 5) << 2;
+            let byte = if byte_off == 0 {
+                base_byte
+            } else {
+                let k = self.s.m.i32(byte_off);
+                self.s.m.bin(self.cur, Bin::Add, base_byte, k)
+            };
+            return Ok(self.load_table_slot(byte));
+        }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Smem {
             base,
@@ -10739,20 +10858,7 @@ impl<'a> Lower<'a> {
             RootType::Table => {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
-                let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
-                let iu = self.s.m.undef(i32t);
-                let mask = self.s.m.i8(1);
-                let align = self.s.m.i32(4);
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, byte, iu, mask, align],
-                );
-                let f = self.s.m.extract(c, r, 0);
-                self.as_int(f)
+                self.load_table_slot(byte)
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
                 0 => index,
@@ -17541,5 +17647,230 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+#[cfg(test)]
+mod table_preshift_tests {
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    fn s_load_dwordx4_off(dst: u8, base: u8, byte_off: u32) -> [u32; 2] {
+        [
+            (0x3D << 26) | (0x02 << 18) | (u32::from(dst) << 6) | (u32::from(base) >> 1),
+            (125 << 25) | (byte_off & 0x001F_FFFF),
+        ]
+    }
+
+    fn s_load_dwordx4_reg(dst: u8, base: u8, soff: u8) -> [u32; 2] {
+        [
+            (0x3D << 26) | (0x02 << 18) | (u32::from(dst) << 6) | (u32::from(base) >> 1),
+            u32::from(soff) << 25,
+        ]
+    }
+
+    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    #[test]
+    fn static_table_slot_uses_preshifted_entry_base() {
+        #[derive(Clone, Copy)]
+        enum Extra {
+            None,
+            Unaligned16,
+            Dynamic,
+        }
+        let run = |extra: Extra| -> super::Lowered {
+            let mut words = vec![s_mov_b32(5, 0x80)];
+            // Two static 32-byte-aligned table entries at byte offsets 32 and 64 (slots 1 and 2).
+            words.extend_from_slice(&s_load_dwordx4_off(8, 4, 32));
+            words.extend_from_slice(&s_load_dwordx4_off(12, 4, 64));
+            words.push(vop1(0x001, 1, 0));
+            words.push(vop1(0x001, 2, 1));
+            words.extend_from_slice(&buffer_store_dword(1, 8, 0));
+            words.extend_from_slice(&buffer_store_dword(2, 12, 4));
+            match extra {
+                Extra::None => {}
+                Extra::Unaligned16 => {
+                    // Static non-32-byte-aligned offset (`total = 16`, `total & 31 != 0`):
+                    // must fall back to the exact wrapping `heap_slot` path.
+                    words.extend_from_slice(&s_load_dwordx4_off(16, 4, 16));
+                    words.extend_from_slice(&buffer_store_dword(1, 16, 8));
+                }
+                Extra::Dynamic => {
+                    // Dynamic table entry indexed by root constant s3.
+                    words.extend_from_slice(&s_load_dwordx4_reg(16, 4, 3));
+                    words.extend_from_slice(&buffer_store_dword(1, 16, 8));
+                }
+            }
+            words.push(S_ENDPGM);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![
+                    UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 8,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                    UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 16,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 5 << 1,
+                    threads: [32, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+            let st = structure::structure(&p).expect("st");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+            let io = io::raise(&p, &native).expect("io");
+            let parts = super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            super::lower(&parts).expect("lower")
+        };
+
+        let static_only = run(Extra::None);
+        let with_unaligned = run(Extra::Unaligned16);
+        let with_dyn = run(Extra::Dynamic);
+        assert!(!static_only.dxil.is_empty());
+        assert!(!with_unaligned.dxil.is_empty());
+        assert!(!with_dyn.dxil.is_empty());
+        // Two static 32-byte-aligned table slots share 1 entry-block `base_byte` (`LShr(_, 5)` + `Shl(_, 2)`),
+        // whereas unaligned (`total = 16`) and dynamic slots keep their own wrapping `LShr(_, 5)` ops.
+        assert_eq!(
+            static_only.entry_base_lshr5, 1,
+            "entry block must emit exactly one LShr 5 feeding the hoisted table base_byte"
+        );
+        assert_eq!(
+            static_only.shared_base_offsets,
+            vec![4, 8],
+            "both static 32-byte-aligned table slots (32 -> +4, 64 -> +8) must share the single hoisted base_byte"
+        );
+        assert_eq!(
+            static_only.table_lshr5, 1,
+            "two static 32-byte-aligned table slots must share one entry-block LShr 5"
+        );
+        assert_eq!(with_unaligned.entry_base_lshr5, 1);
+        assert_eq!(with_unaligned.shared_base_offsets, vec![4, 8]);
+        assert!(
+            with_unaligned.table_lshr5 > 1,
+            "unaligned static table offset (total = 16) must fall back to wrapping LShr 5 (got {})",
+            with_unaligned.table_lshr5
+        );
+        assert_eq!(with_dyn.entry_base_lshr5, 1);
+        assert_eq!(with_dyn.shared_base_offsets, vec![4, 8]);
+        assert!(
+            with_dyn.table_lshr5 > 1,
+            "dynamic table slot must retain its own exact wrapping LShr 5 (got {})",
+            with_dyn.table_lshr5
+        );
+    }
+
+    #[test]
+    fn preshifted_table_byte_offset_is_bit_exact_under_host_contract() {
+        // Because the fast path requires `(total & 31) == 0` and `total <= 0x0100_0000`,
+        // `user_data + total` cannot carry from bits 0..5 regardless of `user_data`'s low
+        // 5 bits (including non-32-byte-aligned values such as 16), and cannot wrap 32 bits
+        // under the host's `< 64 MiB` bound (`draw.rs` / `host.rs`).
+        let user_bases = [
+            0u32,
+            1,
+            4,
+            16, // e.g. misaligned / sampler-sized stride
+            31,
+            32,
+            64,
+            0x0000_03E0,
+            0x0000_03F0,
+            0x001F_FFE0,
+            0x01FF_FFE0, // max 32B-aligned < 32 MiB (scratch chunk * 8)
+            0x01FF_FFFF, // max < 32 MiB with all low 5 bits set
+            0x03FF_FFE0, // max 32B-aligned < 64 MiB (2M view heap * 32)
+            0x03FF_FFFF, // max < 64 MiB with all low 5 bits set
+        ];
+        let aligned_totals = [
+            0u32,
+            32,
+            64,
+            96,
+            0x0000_1220,
+            0x00FF_FFE0,
+            0x0100_0000,
+        ];
+        for &u in &user_bases {
+            for &total in &aligned_totals {
+                assert_eq!(total & 31, 0);
+                let exact = (u.wrapping_add(total) >> 5) << 2;
+                let preshifted = ((u >> 5) << 2).wrapping_add((total >> 5) << 2);
+                assert_eq!(
+                    preshifted, exact,
+                    "mismatch for user_data={u:#x}, total={total:#x}"
+                );
+            }
+        }
+        // Explicit counterexample showing why `(total & 31) == 0` is required:
+        // for `user_data = 16` and `total = 16`, low-5-bit carry crosses bit 5.
+        let (u_mis, t_mis) = (16u32, 16u32);
+        assert_eq!((u_mis.wrapping_add(t_mis) >> 5) << 2, 4);
+        assert_eq!(((u_mis >> 5) << 2).wrapping_add((t_mis >> 5) << 2), 0);
     }
 }
