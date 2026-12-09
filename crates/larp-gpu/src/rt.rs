@@ -106,7 +106,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR, s};
 
 use crate::askwhy::{Ask, Who};
-use crate::host::{HostList, host, transition};
+use crate::host::{HostList, host, transition, uav_barrier_for};
 use crate::sparse::{Class, Span, Sparse};
 
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
