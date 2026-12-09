@@ -519,3 +519,31 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn bounded_writer_queue_cap_and_pending_cleanup_avoid_deadlock() {
+    assert_eq!(WRITER_QUEUE_CAP, 2048);
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let first: Arc<[u8]> = Arc::from(BLOB_A);
+    let second: Arc<[u8]> = Arc::from(BLOB_B);
+    // Keeping a newer blob under the same key must not be clobbered by forgetting the older one.
+    {
+        let mut pending = store.pending.lock().unwrap();
+        pending.insert(PSO.to_owned(), second.clone());
+    }
+    COUNTS.queue.fetch_add(1, Relaxed);
+    forget(&store.pending, PSO, &first);
+    assert!(
+        store
+            .pending
+            .lock()
+            .unwrap()
+            .get(PSO)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &second)),
+        "forgetting a superseded blob must leave the newer pending entry intact"
+    );
+    COUNTS.queue.fetch_add(1, Relaxed);
+    forget(&store.pending, PSO, &second);
+    assert!(!store.pending.lock().unwrap().contains_key(PSO));
+}

@@ -43,7 +43,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -811,22 +811,31 @@ enum Job {
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(dir) = &store.entries else {
-        let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
-        retain(&mut pending, &mut retained, name, blob, store.retained_cap);
-        return;
+    let dir = {
+        let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(dir) = &store.entries else {
+            let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
+            retain(&mut pending, &mut retained, name, blob, store.retained_cap);
+            return;
+        };
+        pending.insert(name.to_owned(), blob.clone());
+        COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+        dir.clone()
     };
-    pending.insert(name.to_owned(), blob.clone());
-    COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+    // Drop `store.pending` before sending onto the bounded channel so the
+    // writer thread can never deadlock acquiring `store.pending` in `forget`.
+    let job_blob = blob.clone();
     if !send(Job::Entry {
-        dir: dir.clone(),
+        dir,
         pending: store.pending.clone(),
         name: name.to_owned(),
-        blob,
+        blob: job_blob,
         replace,
     }) {
-        pending.remove(name);
+        let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, &blob)) {
+            pending.remove(name);
+        }
         COUNTS.queue.fetch_sub(1, Relaxed);
     }
 }
@@ -851,11 +860,19 @@ fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
 
-/// Sends `job` to the writer, started on first use; whether it went.
-fn send(job: Job) -> bool {
-    static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
+/// Maximum entries queued ahead of the background blob writer before
+/// producers block for backpressure, preventing unbounded RAM spikes during
+/// large pipeline loads or preloads.
+const WRITER_QUEUE_CAP: usize = 2048;
+
+/// Returns a cloned handle to the background blob writer's bounded channel,
+/// spawning the writer thread on first use. Cloning under the short lock lets
+/// callers block on `send` or call `try_send` without ever stalling other
+/// threads behind the sender mutex.
+fn writer_sender() -> Option<SyncSender<Job>> {
+    static WRITER: OnceLock<Option<Mutex<SyncSender<Job>>>> = OnceLock::new();
     let writer = WRITER.get_or_init(|| {
-        let (sender, jobs) = channel::<Job>();
+        let (sender, jobs) = sync_channel::<Job>(WRITER_QUEUE_CAP);
         let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
             // Below the title's threads and ours that it waits for.
             // SAFETY: a plain call on our own thread.
@@ -884,9 +901,19 @@ fn send(job: Job) -> bool {
             }
         }
     });
-    writer
-        .as_ref()
-        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+    writer.as_ref().map(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+/// Sends `job` to the writer, started on first use; blocks if the bounded
+/// queue is full and returns whether it went.
+fn send(job: Job) -> bool {
+    writer_sender().is_some_and(|sender| sender.send(job).is_ok())
+}
+
+/// Non-blocking send for periodic sweep flushes (`save_soon`) so the host
+/// sweep thread never blocks behind a full writer queue.
+fn try_send(job: Job) -> bool {
+    writer_sender().is_some_and(|sender| sender.try_send(job).is_ok())
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
@@ -939,9 +966,10 @@ pub(crate) fn save_soon() {
     if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
         return;
     }
-    LAST.store(now, Relaxed);
-    WRITTEN.store(written, Relaxed);
-    send(Job::Created);
+    if try_send(Job::Created) {
+        LAST.store(now, Relaxed);
+        WRITTEN.store(written, Relaxed);
+    }
 }
 
 /// At the end (`end_title`): waits up to 2 s for the
