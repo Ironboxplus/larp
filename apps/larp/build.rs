@@ -218,6 +218,9 @@ fn replacements() {
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
+    // The dxc defines the outputs were compiled with, in a file beside the output folder (that
+    // folder is packaged whole): another set (a diagnostics build after a plain one, or the other
+    // way) compiles every replacement again.
     let stamp = out.with_extension("defines");
     let defines = shader_defines::defines(std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some());
     let defines_stamp = shader_defines::stamp(&defines);

@@ -225,7 +225,10 @@ A view declared with `positions` adds to the interface:
 - `u252 space1`, the counters: the replacement may add to the 16 dwords from byte 34000
   (`crate::rt::POSITION_COUNTS_AT`): per block b (0 to 3) at dword 3b lanes at its position test, 3b + 1 lanes
   with positions, 3b + 2 normals of length 0; at 12 lanes at the facing test, at 13 lanes passing it. The
-  diagnostics report prints them per frame.
+  diagnostics report prints them per frame. The adds go inside `#ifdef LARP_RT_COUNTS` (see `rt_count()` in
+  the six RT lighting replacements): `build.rs` defines it only when the `larp` package's own `diagnostics`
+  feature is on, so a plain build adds nothing, and a diagnostics executable given a folder built without
+  it (a release package's, or after a plain build) reads these counters as 0.
 
 All three are root UAVs (`RWByteAddressBuffer`), read only but the counters: the pool is written on one list
 and read on others, on both queues, so it stays in unordered access. Root views have no bounds: read an

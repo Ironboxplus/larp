@@ -1,8 +1,9 @@
 //! The dxc defines a build of the replacement shaders takes, and whether outputs a build
 //! made with another set can be kept.
 
-/// The defines for a build with the `diagnostics` feature `on` or off: the ray tracing
-/// counters (`rt_count` in the replacements) are compiled only into diagnostics builds.
+/// The defines for a build with the `larp` package's own `diagnostics` feature on or off
+/// (`larp-gpu/diagnostics` alone does not count): the ray tracing counters (`rt_count` in the
+/// replacements) are compiled only into diagnostics builds.
 pub fn defines(diagnostics: bool) -> Vec<&'static str> {
     if diagnostics {
         vec!["-DLARP_RT_COUNTS"]
