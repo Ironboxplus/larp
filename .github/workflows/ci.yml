@@ -9,10 +9,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# One concurrency group per commit so rolling commits run side-by-side instead
-# of cancelling in-flight runs whose logs or caches we still need.
+# Cancel superseded PR runs while allowing rolling branch pushes to complete side-by-side.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || 'pr' }}
   cancel-in-progress: true
 
 permissions:
@@ -117,6 +116,7 @@ jobs:
 
   windows-test:
     name: Windows Tests & Diagnostics Check
+    needs: hygiene
     runs-on: windows-latest
     env:
       CARGO_TERM_COLOR: always
@@ -161,8 +161,34 @@ jobs:
         with:
           shared-key: win-test-v1
           cache-all-crates: true
-          cache-on-failure: true
+          cache-on-failure: false
           save-if: true
+
+      - name: Identify DXC compiler version for shader cache key
+        id: dxc-id
+        if: steps.filter.outputs.code_changed == 'true'
+        shell: pwsh
+        run: |
+          $kits = 'C:\Program Files (x86)\Windows Kits\10\bin'
+          $dxc = $null
+          if (Test-Path $kits) {
+            $dxc = Get-ChildItem -LiteralPath $kits -Directory |
+              Sort-Object Name |
+              ForEach-Object { Join-Path $_.FullName 'x64\dxc.exe' } |
+              Where-Object { Test-Path $_ } |
+              Select-Object -Last 1
+          }
+          if (-not $dxc) {
+            $cmd = Get-Command dxc.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $dxc = $cmd.Source }
+          }
+          if ($dxc -and (Test-Path $dxc)) {
+            $hash = (Get-FileHash -LiteralPath $dxc -Algorithm SHA256).Hash.Substring(0, 16)
+            "hash=$hash" >> $env:GITHUB_OUTPUT
+            Write-Host "DXC compiler: $dxc ($hash)"
+          } else {
+            "hash=unknown" >> $env:GITHUB_OUTPUT
+          }
 
       - name: Cache compiled DXC replacement shaders
         id: shader-cache
@@ -170,7 +196,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/shader-replace
-          key: dxc-shaders-${{ runner.os }}-${{ hashFiles('shaders/**', 'apps/larp/build.rs', 'apps/larp/build_support/**') }}
+          key: dxc-shaders-${{ runner.os }}-${{ steps.dxc-id.outputs.hash }}-${{ hashFiles('shaders/**', 'apps/larp/build.rs', 'apps/larp/build_support/**') }}
 
       - name: Refresh cached shader mtimes after checkout
         if: steps.filter.outputs.code_changed == 'true' && steps.shader-cache.outputs.cache-hit == 'true'
@@ -206,6 +232,7 @@ jobs:
 
   windows-release:
     name: Windows Release Build
+    needs: hygiene
     runs-on: windows-latest
     env:
       CARGO_TERM_COLOR: always
@@ -250,8 +277,34 @@ jobs:
         with:
           shared-key: win-release-v1
           cache-all-crates: true
-          cache-on-failure: true
+          cache-on-failure: false
           save-if: true
+
+      - name: Identify DXC compiler version for shader cache key
+        id: dxc-id
+        if: steps.filter.outputs.code_changed == 'true'
+        shell: pwsh
+        run: |
+          $kits = 'C:\Program Files (x86)\Windows Kits\10\bin'
+          $dxc = $null
+          if (Test-Path $kits) {
+            $dxc = Get-ChildItem -LiteralPath $kits -Directory |
+              Sort-Object Name |
+              ForEach-Object { Join-Path $_.FullName 'x64\dxc.exe' } |
+              Where-Object { Test-Path $_ } |
+              Select-Object -Last 1
+          }
+          if (-not $dxc) {
+            $cmd = Get-Command dxc.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $dxc = $cmd.Source }
+          }
+          if ($dxc -and (Test-Path $dxc)) {
+            $hash = (Get-FileHash -LiteralPath $dxc -Algorithm SHA256).Hash.Substring(0, 16)
+            "hash=$hash" >> $env:GITHUB_OUTPUT
+            Write-Host "DXC compiler: $dxc ($hash)"
+          } else {
+            "hash=unknown" >> $env:GITHUB_OUTPUT
+          }
 
       - name: Cache compiled DXC replacement shaders
         id: shader-cache
@@ -259,7 +312,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/shader-replace
-          key: dxc-shaders-${{ runner.os }}-${{ hashFiles('shaders/**', 'apps/larp/build.rs', 'apps/larp/build_support/**') }}
+          key: dxc-shaders-${{ runner.os }}-${{ steps.dxc-id.outputs.hash }}-${{ hashFiles('shaders/**', 'apps/larp/build.rs', 'apps/larp/build_support/**') }}
 
       - name: Refresh cached shader mtimes after checkout
         if: steps.filter.outputs.code_changed == 'true' && steps.shader-cache.outputs.cache-hit == 'true'
@@ -295,7 +348,7 @@ jobs:
           )
         uses: actions/upload-artifact@v4
         with:
-          name: larp-win-${{ github.sha }}
+          name: ${{ github.event_name == 'pull_request' && format('larp-pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) || format('larp-win-{0}', github.sha) }}
           path: |
             target/release/larp.exe
             target/release/SHA256.txt
