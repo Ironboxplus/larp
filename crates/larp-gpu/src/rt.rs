@@ -3499,15 +3499,20 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
     if let Some(post) = post {
-        // SAFETY: an open list; the buffer was written by this list's builds.
+        // SAFETY: an open list; the buffer was written by this list's builds
+        // and already synchronized by the post-build UAV barrier in `record_jobs`.
         unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
+            l.list.ResourceBarrier(&[transition(
+                &post.resource,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
         }
         l.keep(&post.resource);
     }
+    let mut written_copies: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
+    let mut seen: Vec<*mut std::ffi::c_void> = Vec::new();
+    let mut copied_uav: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3547,11 +3552,16 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            crate::host::push_unique_uav_barrier(&mut seen, &mut copied_uav, &copy.buffer);
+            written_copies.push(copy);
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    if !copied_uav.is_empty() {
+        // SAFETY: an open list; every barrier borrows a live buffer kept in `written_copies`.
+        unsafe { l.list.ResourceBarrier(&copied_uav) };
+    }
+    drop(written_copies);
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
