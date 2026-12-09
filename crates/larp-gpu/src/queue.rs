@@ -1205,7 +1205,9 @@ extern "system" fn present(
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
+    let released = std::time::Instant::now();
     release_held_at_present(crate::host::late());
+    crate::submitzones::present_part(crate::submitzones::PRESENT_RELEASE, released);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1275,7 +1277,9 @@ extern "system" fn present(
             .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
         let reflex = crate::reflex::present_begin();
+        let hosted = std::time::Instant::now();
         let shown = host.present(&texture, &over, frame);
+        crate::submitzones::present_part(crate::submitzones::PRESENT_HOST, hosted);
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);

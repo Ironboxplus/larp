@@ -1297,6 +1297,68 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// A picture the title's thread put into the swap chain's buffer and
+    /// left for [`pacer`] to present ([`Owed`]).
+    owed: Owed,
+}
+
+/// A present the title's thread owes: it records a picture's copy into the
+/// swap chain's current buffer and sends it, and leaves the swap chain's
+/// `Present`, which blocks while the swap chain holds its most frames, to
+/// [`pacer`]. The title's thread then goes on to its next frame's work at
+/// once, and the card is not left without it while that thread waits on
+/// the swap chain (some 2-5 ms a frame of the card standing with nothing
+/// sent, a 6 GB card at 20-24 frames a second with frame generation on).
+/// A console engine's render thread hands its frame to a present thread
+/// so.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Owed {
+    /// Nothing owed.
+    None,
+    /// A picture is in the swap chain's current buffer, not yet presented:
+    /// whoever holds the lock may present it (in order, before any other
+    /// picture goes into a buffer).
+    Recorded,
+    /// [`pacer`] presents it, with the lock let go: nothing else goes into
+    /// a buffer until it has ([`settled`]).
+    Presenting,
+}
+
+/// What a picture just recorded into the swap chain's buffer leaves owed:
+/// [`pacer`] presents its own at once, and the title's thread leaves its
+/// picture for the pacer to present.
+fn owed_after_recording(pacing: bool) -> Owed {
+    if pacing { Owed::None } else { Owed::Recorded }
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_title_thread_leaves_its_present_owed() {
+    assert_eq!(owed_after_recording(false), Owed::Recorded);
+    assert_eq!(owed_after_recording(true), Owed::None);
+}
+
+/// Told when an owed present ([`Owed`]) is done.
+static OWED: Condvar = Condvar::new();
+
+/// The lock of [`PRESENTING`] once nothing is owed ([`Owed`]): an owed
+/// picture not yet taken by [`pacer`] is presented here, on the caller's
+/// thread, and one the pacer presents is waited for.
+fn settled(mut presenting: MutexGuard<'static, Option<Presenting>>) -> MutexGuard<'static, Option<Presenting>> {
+    loop {
+        match presenting.as_ref().map(|p| p.owed) {
+            Some(Owed::Recorded) => {
+                if let Some(p) = presenting.as_mut() {
+                    p.owed = Owed::None;
+                    p.present();
+                }
+            }
+            Some(Owed::Presenting) => {
+                presenting = OWED.wait(presenting).unwrap_or_else(|e| e.into_inner());
+            }
+            _ => return presenting,
+        }
+    }
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1334,6 +1396,7 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            owed: Owed::None,
         })
     }
 
@@ -1434,6 +1497,16 @@ impl Presenting {
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) {
         let Some(pictures) = self.pictures.clone() else { return };
+        let pacing = PACING.with(std::cell::Cell::get);
+        // A picture owed and not yet taken by the pacer goes first, in
+        // order: the buffer this one goes into is the one after it.
+        // (The pacer presents what it owes with the lock let go, and the
+        // lock's holders here have waited for that: [`settled`].)
+        debug_assert_ne!(self.owed, Owed::Presenting);
+        if self.owed == Owed::Recorded {
+            self.owed = Owed::None;
+            self.present();
+        }
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1489,15 +1562,17 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present();
+            self.owed = owed_after_recording(pacing);
+            if self.owed == Owed::None {
+                self.present();
+            } else {
+                WAITING.notify_one();
+            }
         }
     }
 
     fn present(&self) {
-        let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
-        PRESENTED.fetch_add(1, Relaxed);
+        present_to(&self.swap_chain);
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -1513,6 +1588,12 @@ impl Presenting {
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
                     self.show(host, Shown::Kept);
+                    // Presented here: the caller may present a frame of
+                    // its own next, as it is ([`present`]'s steps aside).
+                    if self.owed == Owed::Recorded {
+                        self.owed = Owed::None;
+                        self.present();
+                    }
                 }
             }
         }
@@ -2111,7 +2192,11 @@ pub(crate) fn present(
         // Off, and nothing of ours is left.
         return false;
     }
-    let mut presenting = held(&PRESENTING);
+    let locking = Instant::now();
+    // Nothing owed from the last frame first ([`Owed`]): the pacer has
+    // presented it by now unless the swap chain holds it back.
+    let mut presenting = settled(held(&PRESENTING));
+    crate::submitzones::present_part(crate::submitzones::PRESENT_LOCK, locking);
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
@@ -2434,7 +2519,7 @@ pub(crate) fn present(
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
-    let mut presenting = held(&PRESENTING);
+    let mut presenting = settled(held(&PRESENTING));
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
@@ -2469,12 +2554,52 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     slot.saturating_sub(margin)
 }
 
-/// The thread that shows the pictures that wait, each at its time.
+thread_local! {
+    /// Whether this thread is the pacer's (its Present calls are counted apart).
+    static PACING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Presents our picture in `swap_chain`'s current buffer (counted by the
+/// thread that does: the title's or the pacer's).
+fn present_to(swap_chain: &IDXGISwapChain3) {
+    let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+    let called = Instant::now();
+    // SAFETY: our swap chain, whose current buffer a list on the queue writes.
+    crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) });
+    let part = if PACING.with(std::cell::Cell::get) {
+        crate::submitzones::PRESENT_PACER
+    } else {
+        crate::submitzones::PRESENT_SWAP
+    };
+    crate::submitzones::present_part(part, called);
+    PRESENTED.fetch_add(1, Relaxed);
+}
+
+/// The thread that shows the pictures that wait, each at its time, and
+/// presents what the title's thread owes ([`Owed`]) with the lock let go.
 fn pacer() {
+    PACING.with(|p| p.set(true));
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
+        // What the title's thread owes first: presented with the lock let
+        // go, so that thread can make its next frame's pictures meanwhile;
+        // no picture goes into a buffer until it is done ([`settled`]).
+        if let Some(p) = presenting.as_mut()
+            && p.owed == Owed::Recorded
+        {
+            p.owed = Owed::Presenting;
+            let swap_chain = p.swap_chain.clone();
+            drop(presenting);
+            present_to(&swap_chain);
+            presenting = held(&PRESENTING);
+            if let Some(p) = presenting.as_mut() {
+                p.owed = Owed::None;
+            }
+            OWED.notify_all();
+            continue;
+        }
         if let Some(p) = presenting.as_mut() {
             p.land();
         }
