@@ -2407,8 +2407,57 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Parses `LARP_HOST_NATIVE_F16`:
+/// - `"0"` / `"false"` / `"off"` / `"no"` -> `Some(false)` (explicit off switch)
+/// - `"1"` / `"true"` / `"on"` / `"yes"` -> `Some(true)` (explicit on)
+/// - unset or any other value -> `None` (automatic)
+pub fn parse_host_native_f16_env(raw: Option<&str>) -> Option<bool> {
+    let s = raw?.trim();
+    if s.eq_ignore_ascii_case("0")
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else if s.eq_ignore_ascii_case("1")
+        || s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("on")
+        || s.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Reads the `LARP_HOST_NATIVE_F16` environment override, if set.
+pub fn host_native_f16_override() -> Option<bool> {
+    parse_host_native_f16_env(std::env::var("LARP_HOST_NATIVE_F16").ok().as_deref())
+}
+
+/// Resolves whether runtime shader lowering enables SM 6.2 native `half` ops
+/// for the verified bit-exact add/sub/mul and conversion subset:
+/// - `Some(false)` forces it off on any adapter (rollback / A/B switch).
+/// - `Some(true)` enables it on any non-software adapter reporting `hw_supported`.
+/// - `None` (auto) enables it on NVIDIA hardware reporting `hw_supported`
+///   (excluding software/WARP and non-NVIDIA adapters where hardware half
+///   denormal flushing or `fptrunc` behavior diverges).
+pub fn resolve_host_native_f16(
+    hw_supported: bool,
+    is_nvidia: bool,
+    is_software: bool,
+    env_override: Option<bool>,
+) -> bool {
+    match env_override {
+        Some(false) => false,
+        Some(true) => !is_software && hw_supported,
+        None => !is_software && is_nvidia && hw_supported,
+    }
+}
+
 /// Enables or disables SM 6.2 native `half` (`f16`) lowering for round-to-nearest-even
-/// 16-bit floating-point arithmetic and conversions.
+/// 16-bit floating-point add/sub/mul and conversions (`mad`/`mac`/`fma` remain on
+/// the two-rounding f32 path).
 pub fn set_host_uses_native_f16(enabled: bool) {
     HOST_NATIVE_F16.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
@@ -5356,12 +5405,6 @@ impl<'a> Lower<'a> {
     fn unary_f16(&mut self, op: u32, h: V) -> V {
         let f16t = self.s.m.half();
         self.s.op(self.cur, "unary.f16", Attr::ReadNone, f16t, op, &[h])
-    }
-
-    fn fmad_f16(&mut self, a: V, b: V, c: V) -> V {
-        let f16t = self.s.m.half();
-        self.s
-            .op(self.cur, "tertiary.f16", Attr::ReadNone, f16t, 46, &[a, b, c])
     }
 
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
@@ -12026,31 +12069,9 @@ impl<'a> Lower<'a> {
             };
             return float_result(self, r);
         }
-        if native_f16
-            && matches!(
-                name,
-                "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16"
-            )
-        {
-            let (a, b) = (self.half_f16_src(inst, 0)?, self.half_f16_src(inst, 1)?);
-            let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
-                let Some(Operand::Vector { reg, .. }) = v.dst else {
-                    return Err("an accumulator");
-                };
-                let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
-                let x = if v.opsel >> 3 & 1 != 0 {
-                    let k16 = self.s.m.i32(16);
-                    self.s.m.bin(c, Bin::LShr, x, k16)
-                } else {
-                    x
-                };
-                self.i32_to_half(x)
-            } else {
-                self.half_f16_src(inst, 2)?
-            };
-            let r = self.fmad_f16(a, b, acc);
-            return half_result(self, r);
-        }
+        // Keep `v_fma_f16`, `v_fmac_f16`, `v_mad_f16`, and `v_mac_f16` on the
+        // two-rounding f32 path: DXIL `FMad.f16` executes with single rounding
+        // on hardware and is not bit-exact with the existing f32 lowering.
         if float3.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
@@ -12330,10 +12351,12 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a packed integer operation");
         }
         let c = self.cur;
+        // Keep `v_pk_fma_f16` on the two-rounding f32 path alongside scalar
+        // `fma`/`fmac`/`mad`/`mac`; only bit-exact `add_f16` / `mul_f16` use native half.
         let native_f16 = float
             && host_uses_native_f16()
             && self.mode16 != Some(3)
-            && matches!(op, "add_f16" | "mul_f16" | "fma_f16");
+            && matches!(op, "add_f16" | "mul_f16");
         if native_f16 {
             let mut halves = Vec::new();
             for high in [false, true] {
@@ -12350,8 +12373,7 @@ impl<'a> Lower<'a> {
                 }
                 let mut r = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
-                    "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
-                    _ => self.fmad_f16(xs[0], xs[1], xs[2]),
+                    _ => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
                 };
                 if v.clamp {
                     r = self.unary_f16(7, r);
@@ -16975,6 +16997,77 @@ mod int_image_load_tests {
         assert!(i32_consts.contains(&0x7F80_0000), "missing infinity threshold: {i32_consts:#x?}");
         assert!(i32_consts.contains(&0x7E00), "missing quiet NaN mask: {i32_consts:#x?}");
         assert!(i32_consts.contains(&0x3FF), "missing 10-bit payload mask: {i32_consts:#x?}");
+    }
+
+    const fn vop3p(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [
+            0x33 << 26 | (op as u32 & 0x7F) << 16 | vdst as u32,
+            (0b111u32 << 27)
+                | (src2 as u32 & 0x1FF) << 18
+                | (src1 as u32 & 0x1FF) << 9
+                | (src0 as u32 & 0x1FF),
+        ]
+    }
+
+    #[test]
+    fn native_f16_keeps_fma_mad_mac_on_f32_path() {
+        // v_fma_f16 v0, v1, v2, v3 (VOP3 0x34b), v_fmac_f16 v0, v1, v2 (VOP2 0x36),
+        // and v_pk_fma_f16 v0, v1, v2, v3 (VOP3P 0x00e) must stay on the f32
+        // two-rounding path (dx.op.tertiary.f32) and never emit dx.op.tertiary.f16.
+        let scalar_fma = vop3_omod(0x34b, 0, 256 + 1, 256 + 2, 256 + 3, 0);
+        let dxil_fma = with_native_f16(true, || emit_image_load_cs(&scalar_fma));
+        let names_fma = dxil_names(&dxil_fma);
+        assert!(names_fma.iter().any(|n| n == "dx.op.tertiary.f32"), "{names_fma:?}");
+        assert!(!names_fma.iter().any(|n| n == "dx.op.tertiary.f16"), "{names_fma:?}");
+
+        let dxil_fmac = with_native_f16(true, || emit_image_load_cs(&[vop2(0x36, 0, 2, 256 + 1)]));
+        let names_fmac = dxil_names(&dxil_fmac);
+        assert!(names_fmac.iter().any(|n| n == "dx.op.tertiary.f32"), "{names_fmac:?}");
+        assert!(!names_fmac.iter().any(|n| n == "dx.op.tertiary.f16"), "{names_fmac:?}");
+
+        let pk_fma = vop3p(0x00e, 0, 256 + 1, 256 + 2, 256 + 3);
+        let dxil_pk_fma = with_native_f16(true, || emit_image_load_cs(&pk_fma));
+        let names_pk_fma = dxil_names(&dxil_pk_fma);
+        assert!(names_pk_fma.iter().any(|n| n == "dx.op.tertiary.f32"), "{names_pk_fma:?}");
+        assert!(!names_pk_fma.iter().any(|n| n == "dx.op.tertiary.f16"), "{names_pk_fma:?}");
+
+        // Positive control: packed add/mul still emit native half without fpext/fptrunc.
+        let pk_mul = vop3p(0x010, 0, 256 + 1, 256 + 2, 0);
+        let dxil_pk_mul = with_native_f16(true, || emit_image_load_cs(&pk_mul));
+        let (muls, fpexts, fptruncs, _, _) = inspect_f16_ops(&dxil_pk_mul);
+        assert_eq!(fpexts, 0, "v_pk_mul_f16 should stay in native half");
+        assert_eq!(fptruncs, 0, "v_pk_mul_f16 should stay in native half");
+        assert_eq!(muls, 2, "v_pk_mul_f16 should emit two native half muls");
+    }
+
+    #[test]
+    fn host_native_f16_env_and_resolution_matrix() {
+        use super::{parse_host_native_f16_env, resolve_host_native_f16};
+
+        for off in ["0", "false", "FALSE", "off", "Off", "no", " 0 "] {
+            assert_eq!(parse_host_native_f16_env(Some(off)), Some(false), "{off:?}");
+        }
+        for on in ["1", "true", "TRUE", "on", "On", "yes", " 1 "] {
+            assert_eq!(parse_host_native_f16_env(Some(on)), Some(true), "{on:?}");
+        }
+        for auto in [None, Some(""), Some("auto"), Some("2")] {
+            assert_eq!(parse_host_native_f16_env(auto), None, "{auto:?}");
+        }
+
+        // Auto: NVIDIA hardware only (never software/WARP or AMD/Intel).
+        assert!(resolve_host_native_f16(true, true, false, None));
+        assert!(!resolve_host_native_f16(true, false, false, None));
+        assert!(!resolve_host_native_f16(true, true, true, None));
+        assert!(!resolve_host_native_f16(false, true, false, None));
+
+        // Explicit off switch disables even on supported NVIDIA hardware.
+        assert!(!resolve_host_native_f16(true, true, false, Some(false)));
+
+        // Explicit on switch allows opt-in on supported non-software adapters,
+        // but still rejects software/WARP or unsupported hardware.
+        assert!(resolve_host_native_f16(true, false, false, Some(true)));
+        assert!(!resolve_host_native_f16(true, true, true, Some(true)));
+        assert!(!resolve_host_native_f16(false, true, false, Some(true)));
     }
 
     #[test]
