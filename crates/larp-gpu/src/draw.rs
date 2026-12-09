@@ -1428,6 +1428,14 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
     u32::try_from(heap.end().saturating_sub(table).div_ceil(32)).unwrap_or(u32::MAX)
 }
 
+/// These constant-view totals are read by the diagnostics submission report.
+macro_rules! count_constant_view {
+    ($counter:expr) => {
+        #[cfg(feature = "diagnostics")]
+        $counter.fetch_add(1, Ordering::Relaxed);
+    };
+}
+
 /// A table's constant view of `size` bytes at `address` inside a piece
 /// (`crate::pieces`), not on 256 bytes of its buffer: where no program was
 /// declared to write the piece, its bytes are its system copy's, read into
@@ -1439,11 +1447,11 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
 /// kept.
 fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants> {
     let Some(from) = crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants) else {
-        crate::host::CARD_CONSTANTS[10].fetch_add(1, Ordering::Relaxed);
+        count_constant_view!(crate::host::CARD_CONSTANTS[10]);
         return None;
     };
     let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
-        crate::host::CARD_CONSTANTS[11].fetch_add(1, Ordering::Relaxed);
+        count_constant_view!(crate::host::CARD_CONSTANTS[11]);
         return None;
     };
     // SAFETY: `size` bytes of the list's scratch memory, which it holds
@@ -1493,7 +1501,7 @@ fn table_constants(
     {
         if let Some(units) = host.heap_view(address, size) {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+            count_constant_view!(crate::host::CONSTANTS_IN_PLACE);
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
             return Some(Constants::InHeap(units));
@@ -1518,30 +1526,31 @@ fn table_constants(
     // into the list's constants buffer, a copy between two transitions
     // behind a wait for every earlier store; or, inside a piece no program
     // writes, read on the CPU from its system copy.
-    let on_card = |shadow: &std::sync::Arc<crate::shadow::Shadow>, which: usize| {
+    let on_card = |shadow: &std::sync::Arc<crate::shadow::Shadow>, _which: usize| {
         shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
         let gpu = shadow.gpu(address);
         let reason = if !gpu.is_multiple_of(256) {
+            #[cfg(feature = "diagnostics")]
             if address.is_multiple_of(256) {
-                crate::host::CARD_CONSTANTS[7].fetch_add(1, Ordering::Relaxed);
+                count_constant_view!(crate::host::CARD_CONSTANTS[7]);
             }
             // Inside a piece: its system copy's bytes, read on the CPU with
             // no copy on the card where no program writes the piece
             // ([`piece_constants`]).
             if shadow.pieces_buffer() {
-                crate::host::CARD_CONSTANTS[8].fetch_add(1, Ordering::Relaxed);
+                count_constant_view!(crate::host::CARD_CONSTANTS[8]);
                 if let Some(at) = piece_constants(list, address, size) {
-                    crate::host::CARD_CONSTANTS[9].fetch_add(1, Ordering::Relaxed);
+                    count_constant_view!(crate::host::CARD_CONSTANTS[9]);
                     return Some(at);
                 }
             }
-            crate::host::CARD_CONSTANTS[which + 1].fetch_add(1, Ordering::Relaxed);
+            count_constant_view!(crate::host::CARD_CONSTANTS[_which + 1]);
             "not on 256 bytes of the host buffer"
         } else if shadow.room(address) < u64::from(size).next_multiple_of(256) {
-            crate::host::CARD_CONSTANTS[which + 2].fetch_add(1, Ordering::Relaxed);
+            count_constant_view!(crate::host::CARD_CONSTANTS[_which + 2]);
             "no room for the view in the host buffer"
         } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
-            crate::host::CARD_CONSTANTS[which].fetch_add(1, Ordering::Relaxed);
+            count_constant_view!(crate::host::CARD_CONSTANTS[_which]);
             return Some(Constants::At(shadow.buffer.clone(), offset));
         } else {
             "not on 256 bytes of the host buffer's own bytes"
@@ -2024,7 +2033,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     if shadow.owned() {
         shadow.refresh(list, address, len, ask);
         if let Some(gpu) = list.card_constants(&shadow, address, len) {
-            crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
+            count_constant_view!(crate::host::CARD_CONSTANTS[6]);
             return Some(gpu);
         }
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
@@ -8100,6 +8109,16 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A release draw can resolve a constant without writing the shared report
+    /// counter. Diagnostics builds count each resolution immediately.
+    #[test]
+    fn constant_view_counts_follow_the_diagnostics_feature() {
+        let counter = AtomicU64::new(0);
+        count_constant_view!(counter);
+        count_constant_view!(counter);
+        assert_eq!(counter.load(Ordering::Relaxed), if cfg!(feature = "diagnostics") { 2 } else { 0 });
+    }
 
     /// Valid draws keep the exact products the unchecked code computed:
     /// `rects * 3 * stride` (vertices) and `rects * 6 * stride` (scratch).
