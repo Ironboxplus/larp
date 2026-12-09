@@ -5916,6 +5916,11 @@ impl<'a> Lower<'a> {
         self.s.op(self.cur, "unary.f16", Attr::ReadNone, f16t, op, &[h])
     }
 
+    fn binary_f16(&mut self, op: u32, a: V, b: V) -> V {
+        let f16t = self.s.m.half();
+        self.s.op(self.cur, "binary.f16", Attr::ReadNone, f16t, op, &[a, b])
+    }
+
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
         // On NVIDIA, D3D12 `dx.op.legacyF32ToF16` rounds toward zero in a
@@ -12763,6 +12768,38 @@ impl<'a> Lower<'a> {
             };
             return half_result(self, r);
         }
+        if native_f16 && host_float_bits() & 1 != 0 && matches!(name, "v_max_f16" | "v_min_f16") {
+            let (a, b) = (self.half_f16_src(inst, 0)?, self.half_f16_src(inst, 1)?);
+            let r = self.binary_f16(if name == "v_max_f16" { 35 } else { 36 }, a, b);
+            return half_result(self, r);
+        }
+        if native_f16 && host_float_bits() & 1 != 0 && matches!(name, "v_max3_f16" | "v_min3_f16") {
+            let (a, b, acc) = (
+                self.half_f16_src(inst, 0)?,
+                self.half_f16_src(inst, 1)?,
+                self.half_f16_src(inst, 2)?,
+            );
+            let op = if name == "v_max3_f16" { 35 } else { 36 };
+            let t = self.binary_f16(op, a, b);
+            let r = self.binary_f16(op, t, acc);
+            return half_result(self, r);
+        }
+        if native_f16
+            && matches!(
+                name,
+                "v_rndne_f16" | "v_floor_f16" | "v_ceil_f16" | "v_trunc_f16"
+            )
+        {
+            let a = self.half_f16_src(inst, 0)?;
+            let op = match name {
+                "v_rndne_f16" => 26,
+                "v_floor_f16" => 27,
+                "v_ceil_f16" => 28,
+                _ => 29,
+            };
+            let r = self.unary_f16(op, a);
+            return half_result(self, r);
+        }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
@@ -17691,6 +17728,37 @@ mod int_image_load_tests {
         assert_eq!(fpexts, 0, "omod = 0 should stay in native half without fpext");
         assert_eq!(fptruncs, 0, "omod = 0 should stay in native half without fptrunc");
         assert_eq!(muls, 1, "omod = 0 should emit one native half mul");
+    }
+
+    #[test]
+    fn native_f16_lowers_max_min_max3_and_rounding_in_half() {
+        // v_rndne_f16 v0, v1 (VOP1 0x5e): stays in native half via dx.op.unary.f16(26).
+        let dxil_rnd = with_native_f16(true, || emit_image_load_cs(&[vop1(0x05e, 0, 256 + 1)]));
+        let names_rnd = dxil_names(&dxil_rnd);
+        let (_, fpexts_rnd, fptruncs_rnd, _, _) = inspect_f16_ops(&dxil_rnd);
+        assert!(names_rnd.iter().any(|n| n == "dx.op.unary.f16"), "{names_rnd:?}");
+        assert_eq!((fpexts_rnd, fptruncs_rnd), (0, 0), "v_rndne_f16 must stay in native half");
+
+        // v_max_f16 v0, v1, v2 (VOP2 0x39) and v_max3_f16 v0, v1, v2, v3 (VOP3 0x354):
+        // emit dx.op.binary.f16 when host_float_bits & 1 != 0, and stay on f32 when 0.
+        let prev_fb = super::TEST_HOST_FLOAT_BITS.replace(Some(1));
+        let prev_nv = super::TEST_HOST_NVIDIA.replace(Some(true));
+        let dxil_max_nv = with_native_f16(true, || emit_image_load_cs(&[vop2(0x39, 0, 2, 256 + 1)]));
+        let dxil_max3_nv = with_native_f16(true, || {
+            emit_image_load_cs(&vop3_omod(0x354, 0, 256 + 1, 256 + 2, 256 + 3, 0))
+        });
+        super::TEST_HOST_FLOAT_BITS.set(Some(0));
+        let dxil_max_f32 = with_native_f16(true, || emit_image_load_cs(&[vop2(0x39, 0, 2, 256 + 1)]));
+        super::TEST_HOST_FLOAT_BITS.set(prev_fb);
+        super::TEST_HOST_NVIDIA.set(prev_nv);
+
+        let names_max_nv = dxil_names(&dxil_max_nv);
+        let names_max3_nv = dxil_names(&dxil_max3_nv);
+        let names_max_f32 = dxil_names(&dxil_max_f32);
+        assert!(names_max_nv.iter().any(|n| n == "dx.op.binary.f16"), "{names_max_nv:?}");
+        assert!(names_max3_nv.iter().any(|n| n == "dx.op.binary.f16"), "{names_max3_nv:?}");
+        assert!(!names_max_f32.iter().any(|n| n == "dx.op.binary.f16"), "{names_max_f32:?}");
+        assert!(names_max_f32.iter().any(|n| n == "dx.op.binary.f32"), "{names_max_f32:?}");
     }
 
     #[test]

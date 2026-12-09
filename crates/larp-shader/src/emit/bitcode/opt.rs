@@ -91,9 +91,9 @@ pub const FIRST: u32 = 32;
 pub const HOIST: u32 = 128;
 /// Loop-invariant instructions computed once, before their natural loop.
 pub const LICM: u32 = 256;
-/// Merges contiguous provably non-wrapping scalar `rawBufferLoad.f32` calls into wide loads.
+/// Merges contiguous provably non-wrapping scalar `rawBufferLoad.{f32,i32}` calls into wide loads.
 pub const COALESCE: u32 = 512;
-/// Eliminates or narrows provably redundant `v_mul_legacy_f32` zero-guards.
+/// Eliminates or narrows provably redundant `v_mul_legacy_f32` zero-guards and non-NaN checks.
 pub const FINITE_MUL: u32 = 1024;
 /// Backward intra-block elision of dead-when-false masked selects.
 /// Currently gated to Wave32 hosts in `shader::Shader::finish` until AMD RDNA
@@ -5565,13 +5565,14 @@ impl Module {
 
 
     /// [`COALESCE`]: merges contiguous provably non-wrapping intra-block scalar
-    /// `rawBufferLoad.f32` calls (`mask = 1`, `align = 4`) on the same
-    /// `(handle, base, shift)` into wide `mask = 3/7/15` loads.
+    /// `rawBufferLoad.f32` and `rawBufferLoad.i32` calls (`mask = 1`, `align = 4`)
+    /// on the same `(func, handle, base, shift)` into wide `mask = 3/7/15` loads.
     fn coalesce_raw_loads(&mut self) -> bool {
         #[derive(Clone, Copy)]
         struct RawLoadInfo {
             inst: u32,
             pos: usize,
+            func: u32,
             handle: V,
             raw_addr: V,
             shift: Option<V>,
@@ -5614,7 +5615,10 @@ impl Module {
                 return None;
             };
             if args.len() != 6
-                || m.funcs[f as usize].name != "dx.op.rawBufferLoad.f32"
+                || !matches!(
+                    m.funcs[f as usize].name.as_str(),
+                    "dx.op.rawBufferLoad.f32" | "dx.op.rawBufferLoad.i32"
+                )
                 || m.int_k(args[0]) != Some((32, 139))
                 || m.int_k(args[4]) != Some((8, 1))
                 || m.int_k(args[5]) != Some((32, 4))
@@ -5679,6 +5683,7 @@ impl Module {
                     return Some(RawLoadInfo {
                         inst: inst_idx,
                         pos,
+                        func: f,
                         handle,
                         raw_addr,
                         shift,
@@ -5709,6 +5714,7 @@ impl Module {
             Some(RawLoadInfo {
                 inst: inst_idx,
                 pos,
+                func: f,
                 handle,
                 raw_addr,
                 shift,
@@ -5744,7 +5750,7 @@ impl Module {
                     seg_end += 1;
                 }
 
-                let mut groups: FxHashMap<(V, Option<V>, Option<V>), Vec<RawLoadInfo>> =
+                let mut groups: FxHashMap<(u32, V, Option<V>, Option<V>), Vec<RawLoadInfo>> =
                     FxHashMap::default();
                 for pos in seg_start..seg_end {
                     let inst_id = body[pos];
@@ -5753,13 +5759,13 @@ impl Module {
                     }
                     if let Some(info) = parse_load(self, inst_id, pos) {
                         groups
-                            .entry((info.handle, info.base, info.shift))
+                            .entry((info.func, info.handle, info.base, info.shift))
                             .or_default()
                             .push(info);
                     }
                 }
 
-                for ((_, base, shift), mut loads) in groups {
+                for ((_, _, base, shift), mut loads) in groups {
                     if loads.len() < 2 {
                         continue;
                     }
@@ -6071,7 +6077,13 @@ impl Module {
                     || (a.hi < 0.0 && b.hi < 0.0);
                 FBound { lo, hi, no_nan: true, no_neg_zero }.ftz_widen()
             } else {
-                FBound::UNKNOWN
+                // Product of finite floats may overflow to ±Inf, never NaN.
+                FBound {
+                    lo: f32::NEG_INFINITY,
+                    hi: f32::INFINITY,
+                    no_nan: true,
+                    no_neg_zero: false,
+                }
             }
         };
 
@@ -6092,7 +6104,13 @@ impl Module {
                     || (lo >= 0.0 && (a.no_neg_zero || b.no_neg_zero));
                 FBound { lo, hi, no_nan: true, no_neg_zero }.ftz_widen()
             } else {
-                FBound::UNKNOWN
+                // Sum of finite floats may overflow to ±Inf, never NaN.
+                FBound {
+                    lo: f32::NEG_INFINITY,
+                    hi: f32::INFINITY,
+                    no_nan: true,
+                    no_neg_zero: false,
+                }
             }
         };
 
@@ -6342,7 +6360,19 @@ impl Module {
                                         if lo.is_finite() && hi.is_finite() {
                                             FBound { lo, hi, no_nan: true, no_neg_zero: true }
                                         } else {
-                                            FBound::UNKNOWN
+                                            FBound {
+                                                lo: 0.0,
+                                                hi: f32::INFINITY,
+                                                no_nan: true,
+                                                no_neg_zero: true,
+                                            }
+                                        }
+                                    } else if a.no_nan {
+                                        FBound {
+                                            lo: 0.0,
+                                            hi: f32::INFINITY,
+                                            no_nan: true,
+                                            no_neg_zero: true,
                                         }
                                     } else {
                                         FBound::UNKNOWN
@@ -6372,7 +6402,7 @@ impl Module {
                                 }
                                 ("dx.op.unary.f32", Some(24)) if args.len() == 2 => {
                                     let a = get_bound(self, &bounds, args[1]).ftz_widen();
-                                    if a.is_finite() && a.lo >= 0.0 {
+                                    if a.no_nan && a.lo >= 0.0 {
                                         FBound {
                                             lo: a.lo.sqrt(),
                                             hi: a.hi.sqrt(),
@@ -6391,7 +6421,19 @@ impl Module {
                                         if lo.is_finite() && hi.is_finite() {
                                             FBound { lo, hi, no_nan: true, no_neg_zero: true }
                                         } else {
-                                            FBound::UNKNOWN
+                                            FBound {
+                                                lo: 0.0,
+                                                hi: f32::INFINITY,
+                                                no_nan: true,
+                                                no_neg_zero: true,
+                                            }
+                                        }
+                                    } else if a.no_nan && a.lo >= 0.0 && a.no_neg_zero {
+                                        FBound {
+                                            lo: 0.0,
+                                            hi: f32::INFINITY,
+                                            no_nan: true,
+                                            no_neg_zero: true,
                                         }
                                     } else {
                                         FBound::UNKNOWN
@@ -6399,16 +6441,12 @@ impl Module {
                                 }
                                 ("dx.op.unary.f32", Some(code @ 26..=29)) if args.len() == 2 => {
                                     let a = get_bound(self, &bounds, args[1]);
-                                    if a.is_finite() {
+                                    if a.no_nan {
                                         let (lo, hi) = (a.lo.floor(), a.hi.ceil());
-                                        if lo.is_finite() && hi.is_finite() {
-                                            let no_neg_zero = lo >= f32::MIN_POSITIVE
-                                                || hi <= -f32::MIN_POSITIVE
-                                                || (a.no_neg_zero && (code == 27 || a.lo >= 0.0));
-                                            FBound { lo, hi, no_nan: true, no_neg_zero }
-                                        } else {
-                                            FBound::UNKNOWN
-                                        }
+                                        let no_neg_zero = lo >= f32::MIN_POSITIVE
+                                            || hi <= -f32::MIN_POSITIVE
+                                            || (a.no_neg_zero && (code == 27 || a.lo >= 0.0));
+                                        FBound { lo, hi, no_nan: true, no_neg_zero }
                                     } else {
                                         FBound::UNKNOWN
                                     }
@@ -6583,11 +6621,76 @@ impl Module {
             }
         };
 
+        let abs_f32_bits_src = |m: &Self, v: V| -> Option<V> {
+            let V::Inst(ai) = v else { return None };
+            let Op::Bin(Bin::And, x, y) = m.insts[ai as usize].op else {
+                return None;
+            };
+            let masked = if m.int_k(y) == Some((32, 0x7FFF_FFFF)) {
+                x
+            } else if m.int_k(x) == Some((32, 0x7FFF_FFFF)) {
+                y
+            } else {
+                return None;
+            };
+            let V::Inst(bi) = masked else { return None };
+            let Op::Cast(Cast::Bitcast, f) = m.insts[bi as usize].op else {
+                return None;
+            };
+            is_float_ty(m, m.type_of(f)).then_some(f)
+        };
+
         let mut repl: Vec<Option<V>> = vec![None; n_insts];
         let mut changed = false;
+        let mut bool_yes: Option<V> = None;
+        let mut bool_no: Option<V> = None;
 
         for &b in &tree.order {
             for &i in &self.blocks[b].body {
+                // Fold provably non-NaN unordered/ordered compares and bit-level
+                // `(|bits(f)| > 0x7F80_0000)` NaN guards (eliminating the 9-10
+                // instruction NaN-payload fixups emitted around hardware f32->f16
+                // conversions whenever the source float is provably non-NaN).
+                if let Op::Cmp(p, x, y) = self.insts[i as usize].op {
+                    let fold_bool: Option<bool> = match p {
+                        pred::UNO | pred::ORD if is_float_ty(self, self.type_of(x)) => {
+                            let bx = get_bound(self, &bounds, x);
+                            let by = get_bound(self, &bounds, y);
+                            (bx.no_nan && by.no_nan).then_some(p == pred::ORD)
+                        }
+                        pred::IUGT if self.int_k(y) == Some((32, 0x7F80_0000)) => {
+                            abs_f32_bits_src(self, x)
+                                .filter(|&f| get_bound(self, &bounds, f).no_nan)
+                                .map(|_| false)
+                        }
+                        pred::IULT if self.int_k(x) == Some((32, 0x7F80_0000)) => {
+                            abs_f32_bits_src(self, y)
+                                .filter(|&f| get_bound(self, &bounds, f).no_nan)
+                                .map(|_| false)
+                        }
+                        pred::IULE if self.int_k(y) == Some((32, 0x7F80_0000)) => {
+                            abs_f32_bits_src(self, x)
+                                .filter(|&f| get_bound(self, &bounds, f).no_nan)
+                                .map(|_| true)
+                        }
+                        pred::IUGE if self.int_k(x) == Some((32, 0x7F80_0000)) => {
+                            abs_f32_bits_src(self, y)
+                                .filter(|&f| get_bound(self, &bounds, f).no_nan)
+                                .map(|_| true)
+                        }
+                        _ => None,
+                    };
+                    if let Some(val) = fold_bool {
+                        let c = if val {
+                            *bool_yes.get_or_insert_with(|| self.bool(true))
+                        } else {
+                            *bool_no.get_or_insert_with(|| self.bool(false))
+                        };
+                        repl[i as usize] = Some(c);
+                        changed = true;
+                    }
+                    continue;
+                }
                 let Op::Select(cond, t_v, f_v) = self.insts[i as usize].op else {
                     continue;
                 };
@@ -11177,6 +11280,107 @@ mod tests {
             m.optimise(DEAD | FOLD | FINITE_MUL);
             assert_eq!(count_selects(&m), 1);
         }
+    }
+
+    #[test]
+    fn coalesce_merges_i32_loads_and_never_cross_merges_with_f32() {
+        let mut m = Module::default();
+        let (void, i8t, i32t, f32t) = (m.void(), m.int(8), m.int(32), m.float());
+        let ptr_i8 = m.ptr(i8t);
+        let h_ty = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let r_i32 = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let r_f32 = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let ld_i32_ty = m.func_ty(r_i32, vec![i32t, h_ty, i32t, i32t, i8t, i32t]);
+        m.ptr(ld_i32_ty);
+        let ld_i32 = m.function("dx.op.rawBufferLoad.i32", ld_i32_ty, Some(Attr::ReadOnly), false);
+        let ld_f32_ty = m.func_ty(r_f32, vec![i32t, h_ty, i32t, i32t, i8t, i32t]);
+        m.ptr(ld_f32_ty);
+        let ld_f32 = m.function("dx.op.rawBufferLoad.f32", ld_f32_ty, Some(Attr::ReadOnly), false);
+        let sink_ty = m.func_ty(void, vec![i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function("dx.op.storeOutput.i32", sink_ty, Some(Attr::NoUnwind), false);
+
+        let b = m.new_block();
+        let (op139, m1, k4, undef_h, undef_i) = (m.i32(139), m.i8(1), m.i32(4), m.undef(h_ty), m.undef(i32t));
+        // 4 contiguous scalar rawBufferLoad.i32 at offsets 0, 4, 8, 12 -> must merge into 1 mask=15 load.
+        let mut acc = m.i32(0);
+        for off in [0u32, 4, 8, 12] {
+            let o = m.i32(off);
+            let r = m.call(b, ld_i32, vec![op139, undef_h, o, undef_i, m1, k4]);
+            let v = m.extract(b, r, 0);
+            acc = m.bin(b, Bin::Add, acc, v);
+        }
+        // Adjacent rawBufferLoad.i32 (offset 32) and rawBufferLoad.f32 (offset 36) -> must NEVER merge.
+        let (o32, o36) = (m.i32(32), m.i32(36));
+        let ri = m.call(b, ld_i32, vec![op139, undef_h, o32, undef_i, m1, k4]);
+        let vi = m.extract(b, ri, 0);
+        let rf = m.call(b, ld_f32, vec![op139, undef_h, o36, undef_i, m1, k4]);
+        let vf = m.extract(b, rf, 0);
+        let vfi = m.cast(b, Cast::Bitcast, vf, i32t);
+        acc = m.bin(b, Bin::Add, acc, vi);
+        acc = m.bin(b, Bin::Add, acc, vfi);
+        m.call(b, sink, vec![acc]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(DEAD | FOLD | COALESCE);
+        let mut i32_masks = Vec::new();
+        let mut f32_masks = Vec::new();
+        for &id in &m.blocks[b].body {
+            if let Op::Call(f, args) = &m.insts[id as usize].op {
+                let mask = m.int_k(args[4]).map(|k| k.1 as u8);
+                match m.funcs[*f as usize].name.as_str() {
+                    "dx.op.rawBufferLoad.i32" => i32_masks.push(mask.unwrap()),
+                    "dx.op.rawBufferLoad.f32" => f32_masks.push(mask.unwrap()),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(i32_masks, vec![15, 1], "4 contiguous i32 loads must coalesce; 32+36 mixed must not");
+        assert_eq!(f32_masks, vec![1], "mixed f32 load at offset 36 must remain scalar");
+    }
+
+    #[test]
+    fn finite_mul_folds_non_nan_checks_and_preserves_unknown_nan_checks() {
+        let run_nan_pack = |known_non_nan: bool, use_uno: bool| -> usize {
+            let (mut m, b, f32t, i32t) = mk_fm_module();
+            let u = emit_unknown_f32(&mut m, b, f32t, "u");
+            let src = if known_non_nan {
+                // Saturate(u) is guaranteed in [0, 1] and non-NaN.
+                emit_unary_f32(&mut m, b, f32t, i32t, 7, u)
+            } else {
+                u
+            };
+            let hw_ty = m.func_ty(i32t, vec![i32t, f32t]);
+            m.ptr(hw_ty);
+            let hw_fn = m.function("dx.op.legacyF32ToF16", hw_ty, Some(Attr::ReadNone), false);
+            let op130 = m.i32(130);
+            let hw = m.call(b, hw_fn, vec![op130, src]);
+            let bits = m.cast(b, Cast::Bitcast, src, i32t);
+            let abs_mask = m.i32(0x7FFF_FFFF);
+            let abs_bits = m.bin(b, Bin::And, bits, abs_mask);
+            let is_nan = if use_uno {
+                m.cmp(b, pred::UNO, src, src)
+            } else {
+                let inf = m.i32(0x7F80_0000);
+                m.cmp(b, pred::IUGT, abs_bits, inf)
+            };
+            let quiet = m.i32(0x7E00);
+            let nan_val = m.bin(b, Bin::Or, abs_bits, quiet);
+            let packed = m.select(b, is_nan, nan_val, hw);
+            let packed_f = m.cast(b, Cast::Bitcast, packed, f32t);
+            emit_sink(&mut m, b, f32t, packed_f);
+
+            m.optimise(DEAD | FOLD | FINITE_MUL);
+            count_selects(&m)
+        };
+
+        assert_eq!(run_nan_pack(true, true), 0, "provably non-NaN fcmp uno select must fold away");
+        assert_eq!(run_nan_pack(true, false), 0, "provably non-NaN bit-level IUGT NaN select must fold away");
+        assert_eq!(run_nan_pack(false, true), 1, "unknown float fcmp uno select must be preserved");
+        assert_eq!(run_nan_pack(false, false), 1, "unknown float bit-level IUGT NaN select must be preserved");
     }
 }
 
