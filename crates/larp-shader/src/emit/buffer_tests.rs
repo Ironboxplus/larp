@@ -1182,7 +1182,7 @@ mod gpu {
             assert_eq!(crate::emit::lower::resolve_host_float_bits(0b101, true), 0b101);
 
             let max_body = [vop2(0x10, 0, 2, vgpr(1))];
-            let prev_wave = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(true));
+            let prev_wave = crate::emit::lower::TEST_HOST_WAVE.replace(Some(32));
             let base_w32 = with_float_bits(0, || build_valu_cs(&max_body).dxil);
             let non_nv_w32 = with_float_bits(
                 crate::emit::lower::resolve_host_float_bits(0b111, false),
@@ -1192,7 +1192,7 @@ mod gpu {
                 crate::emit::lower::resolve_host_float_bits(0b111, true),
                 || build_valu_cs(&max_body).dxil,
             );
-            crate::emit::lower::TEST_HOST_WAVE32.set(prev_wave);
+            crate::emit::lower::TEST_HOST_WAVE.set(prev_wave);
 
             assert_eq!(base_w32, non_nv_w32, "wave32 non-NVIDIA must match baseline DXIL");
             assert_ne!(base_w32, nv_w32, "wave32 NVIDIA with LARP_HOST_FLOAT must emit optimized DXIL");
@@ -1235,9 +1235,9 @@ mod gpu {
     fn translated(body: &[u32], threads: u32, wave64: bool, host_wave32: bool) -> (Vec<(bool, bool)>, usize) {
         super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
         super::super::WIDENED.set(0);
-        let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+        let was = lower::TEST_HOST_WAVE.replace(Some(if host_wave32 { 32 } else { 64 }));
         build_cs_with(body, false, [threads, 1, 1], wave64, true);
-        lower::TEST_HOST_WAVE32.set(was);
+        lower::TEST_HOST_WAVE.set(was);
         let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
         assert!(!handles.is_empty(), "no heap handle made");
         (handles, super::super::WIDENED.get())
@@ -2124,9 +2124,9 @@ mod gpu {
                         super::super::own_bits::FIND_HITS.set(0);
                         super::super::alike::FIND_HITS.set(0);
                         lower::rayquery::SYNTHETIC_HITS.set(0);
-                        let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+                        let was = lower::TEST_HOST_WAVE.replace(Some(if host_wave32 { 32 } else { 64 }));
                         let _ = build_cs_with(body, false, [threads, 1, 1], wave64, true);
-                        lower::TEST_HOST_WAVE32.set(was);
+                        lower::TEST_HOST_WAVE.set(was);
 
                         let program = NativeProgram {
                             stage: HwStage::Cs,
