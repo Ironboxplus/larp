@@ -127,6 +127,16 @@ impl Figures {
     pub(crate) fn reserve(&self) -> u64 {
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
+
+    /// The card-memory usage ceiling up to which shadow copies and mapped
+    /// windows may be placed in dedicated VRAM ([`may_place`]): one
+    /// [`Self::reserve`] below [`Self::target`], matching the tight-VRAM
+    /// threshold in `crate::shadow::let_go_idle` and keeping headroom for
+    /// streamed textures and render targets without stranding ~1 GiB of
+    /// dedicated VRAM unused on 8 GB cards.
+    pub(crate) fn place_limit(&self) -> u64 {
+        self.target().saturating_sub(self.reserve())
+    }
 }
 
 /// The least margin between the budget and the target.
@@ -240,18 +250,21 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
-/// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
-/// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
+/// memory instead of the PC's (`crate::shadow`): with it the use stays at or
+/// under [`Figures::place_limit`] (`target() - reserve()`), leaving headroom
+/// for streamed textures and render targets while avoiding unnecessary PCIe
+/// spills on 8 GB cards. With no figures, it may. What was allowed since the
+/// frame's look is counted atomically with the use so concurrent loads cannot
+/// overshoot the limit together.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    let limit = f.place_limit();
+    PLACED_SINCE
+        .fetch_update(Relaxed, Relaxed, |placed| {
+            let total = f.used.saturating_add(placed).saturating_add(bytes);
+            (total <= limit).then_some(placed.saturating_add(bytes))
+        })
+        .is_ok()
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -357,4 +370,29 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn place_limit_stays_one_reserve_below_target_and_reclaims_8gb_headroom() {
+        // 8 GB laptop GPU (typical Windows DXGI budget ~7,188 MiB).
+        let gpu_8gb = Figures { budget: 7188 << 20, system: 7188 << 20, used: 6072 << 20 };
+        assert_eq!(gpu_8gb.place_limit() + gpu_8gb.reserve(), gpu_8gb.target());
+        // Old 80% floor (5,750 MiB) stranded 540+ MiB under `target - reserve` (6,290 MiB).
+        assert!(gpu_8gb.place_limit() > gpu_8gb.budget / 10 * 8);
+        assert!(gpu_8gb.used < gpu_8gb.place_limit());
+        assert!(gpu_8gb.place_limit() < gpu_8gb.target());
+
+        // 16 GB GPU (~14,800 MiB budget) still reserves >= 1.8 GiB for textures and targets.
+        let gpu_16gb = Figures { budget: 14_800 << 20, system: 14_800 << 20, used: 0 };
+        assert_eq!(gpu_16gb.place_limit() + gpu_16gb.reserve(), gpu_16gb.target());
+        assert!(gpu_16gb.budget - gpu_16gb.place_limit() >= 1800 << 20);
+
+        // Zero or tiny budget never underflows.
+        let tiny = Figures { budget: 128 << 20, system: 128 << 20, used: 0 };
+        assert_eq!(tiny.place_limit(), 0);
+    }
 }
