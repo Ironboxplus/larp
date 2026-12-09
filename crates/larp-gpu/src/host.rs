@@ -3095,6 +3095,7 @@ pub(crate) fn heap_early() {
         return;
     }
     host.copy_send_refs(number, &copies);
+    host.signal_copies();
     drop(copies);
     EARLY_SENDS.fetch_add(1, Ordering::Relaxed);
     let mut buffers: Vec<ID3D12Resource> = Vec::new();
@@ -9590,9 +9591,10 @@ impl Host {
         texture_part(TEXTURE_MIPS_PLAN, part);
         let MipBatch { list: (lease, list), seen, shows, buffers, ops, marked: batch_marked, .. } = batch;
         let mut lists = Vec::with_capacity(2);
-        if !fixes.is_empty()
-            && let Some((fix_lease, fix_list)) = self.small_list()
-        {
+        if !fixes.is_empty() {
+            let (fix_lease, fix_list) = self
+                .small_list()
+                .unwrap_or_else(|| fail(format_args!("no host list for mip state-fix barriers")));
             // SAFETY: a list open on an allocator of its own; live textures.
             unsafe { fix_list.ResourceBarrier(&fixes) };
             lists.push((fix_lease, fix_list));
@@ -11629,6 +11631,10 @@ impl Host {
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
         self.object_send(number);
+        // Any early copy-queue upload (`heap_early`) tagged with `number` must
+        // finish before this flight signals `FINISHED >= number` and releases
+        // its copy command allocator, staging arenas, and `EARLY_HELD` buffers.
+        self.behind_copies(crate::queues::GRAPHICS);
         let from = submitted[crate::queues::GRAPHICS];
         let mut touch = Touch { from, ..Touch::default() };
         if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
@@ -13584,7 +13590,7 @@ impl HostList {
             if *readable {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
-            if shadow.owned() {
+            if shadow.enhanced_barriers() {
                 crate::barriers::record_buffers7(
                     &self.list7,
                     &[crate::barriers::buffer_barrier(

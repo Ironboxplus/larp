@@ -142,6 +142,13 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Whether `buffer` was created with D3D12 enhanced-barrier creation
+    /// (`ID3D12Device10::CreateCommittedResource3` / `CreatePlacedResource2`),
+    /// so `ID3D12GraphicsCommandList7::Barrier` buffer barriers are legal on it
+    /// even after prior implicit copy/UAV accesses in the same list.
+    /// Legacy-created `GPU_UPLOAD`/CVV (`direct`) and `CreateReservedResource`
+    /// (`pieces`) buffers keep this `false` and fall back to `Wait::CopyBefore`.
+    enhanced_barriers: bool,
     /// Of a buffer object's or a taken buffer's copy: `buffer` lies in card
     /// memory the CPU maps, mapped here for the copy's life. Its uploads
     /// write the bytes there, with no copy on the copy queue
@@ -2018,6 +2025,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            enhanced_barriers: false,
             direct: None,
         }
     }
@@ -2102,6 +2110,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.slab = slab;
         shadow.taken = taken;
+        shadow.enhanced_barriers = direct.is_none();
         shadow.direct = direct;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -2129,6 +2138,13 @@ impl Shadow {
     /// their bytes too, and the layer's readers read them there.
     pub(crate) fn owned(&self) -> bool {
         self.owned && self.uploaded.is_none() && !self.fed
+    }
+
+    /// Whether `self.buffer` was created via `Host::owned_title_buffer`
+    /// (D3D12 enhanced-barrier creation) and can safely take enhanced
+    /// `D3D12_BUFFER_BARRIER`s on `ID3D12GraphicsCommandList7`.
+    pub(crate) fn enhanced_barriers(&self) -> bool {
+        self.enhanced_barriers
     }
 
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the

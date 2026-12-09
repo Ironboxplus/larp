@@ -105,8 +105,7 @@ fn summary(
                     if !copy.carded() && !s.non_carded_refreshes.contains(&mine) {
                         s.non_carded_refreshes.push(mine);
                     }
-                    if matches!(step, Step::Refresh(..))
-                        && let Some((w, by)) = line
+                    if let Some((w, by)) = line
                         && super::touches_other(w, by, mine, from, to)
                     {
                         for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
@@ -121,6 +120,19 @@ fn summary(
                 }
                 Step::Run(_) => s.run = true,
                 Step::Host(_) => {}
+            }
+        }
+        // Open write-lock `bufobj` uses are uploaded once per `submit_locked`
+        // call (either via direct `GPU_UPLOAD` CPU memcpy or `copy_queue` DMA).
+        // Splitting after a prefix that may still read the same buffer on the
+        // GPU would overwrite live GPU-read memory; refuse cuts before this list.
+        if !d.open_uses.is_empty() {
+            s.run = true;
+        }
+        for &(at, _, bytes) in d.writes.iter() {
+            if bytes > 0 {
+                let (wa, wb) = page_align(at, at.saturating_add(bytes));
+                s.writes.push((0, wa, wb));
             }
         }
         for &(_, at, [row, rows, pitch]) in d.backs.iter() {
@@ -317,8 +329,13 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
         (line.written.clone(), line.by_copy.clone())
     };
     let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
+    // Release `&HostList` borrows before `list::detach` mutates `List.host` / `List.earlier`.
+    drop(hosts);
     let bounds = plan_bounds(&sums);
-    for pair in bounds.windows(2) {
+    for (idx, pair) in bounds.windows(2).enumerate() {
+        if idx > 0 {
+            crate::submitzones::to(crate::submitzones::Place::Lock);
+        }
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
         host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
     }

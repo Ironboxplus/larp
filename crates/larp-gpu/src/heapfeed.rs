@@ -763,8 +763,10 @@ pub fn written(address: usize, len: usize, event: Event) {
         return;
     }
     let end = address.saturating_add(len);
-    // Outside the heap, once its range is known: no lock.
-    let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    // Outside the heap, once its range is known: no lock (Acquire `RANGE[1]`
+    // before `RANGE[0]` to pair with `fill()`'s Release order).
+    let stop = RANGE[1].load(Ordering::Acquire) as usize;
+    let start = RANGE[0].load(Ordering::Acquire) as usize;
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
@@ -864,9 +866,9 @@ const STRIPES: usize = 256;
 /// in rising order, before the feed's lock.
 static STRIPE_LOCKS: [Mutex<()>; STRIPES] = [const { Mutex::new(()) }; STRIPES];
 
-/// The card's own ranges as [`written_direct`] reads them (the feed's`r
-/// `cards_own`, [`cards_own`]): written with every stripe lock held, read`r
-/// with one held, so the title's threads do not take the feed's lock for`r
+/// The card's own ranges as [`written_direct`] reads them (the feed's
+/// `cards_own`, [`cards_own`]): written with every stripe lock held, read
+/// with one held, so the title's threads do not take the feed's lock for
 /// them.
 struct DirectOwn(std::cell::UnsafeCell<Vec<(usize, usize)>>);
 
@@ -941,7 +943,8 @@ fn written_direct(address: usize, end: usize, event: Event) -> bool {
 /// card buffer as an announcement does, since title memory is the truth of
 /// every byte the CPU writes there.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
-    let (start, end) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let end = RANGE[1].load(Ordering::Acquire) as usize;
+    let start = RANGE[0].load(Ordering::Acquire) as usize;
     if end != 0 && at < end && at.saturating_add(len) > start {
         written(at, len, Event::Layer);
     }

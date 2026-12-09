@@ -237,12 +237,13 @@ static HRESULT made_at(Heaps* heaps, ID3D12Device* device, Piece* piece, const D
     HRESULT hr = device->CreatePlacedResource(piece->heap, piece->allocation->GetOffset(), desc, state, nullptr,
                                               IID_PPV_ARGS(texture));
     if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
-    // The texture holds the piece now; where it does not, this gives the piece back.
-    piece->Release();
+    // On failure, release the placed texture BEFORE releasing the D3D12MA piece
+    // so the underlying heap/allocation outlives the ID3D12Resource.
     if (FAILED(hr) && *texture) {
         (*texture)->Release();
         *texture = nullptr;
     }
+    piece->Release();
     return hr;
 }
 
