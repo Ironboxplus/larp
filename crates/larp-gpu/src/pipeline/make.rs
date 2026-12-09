@@ -179,18 +179,18 @@ impl Pending {
         // are also kept resident unless opted out or Windows commit headroom is low.
         let compute = self.computes();
         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
-        // A quad mask variant is kept once made, under the same commit
+        // A quad mask variant is kept once made, under the same commit/VRAM
         // guard as the drawn ones: the runs list a few hundred
         // (`super::created::note_quad`) and make them while the title is
         // held; released there, each was made again at its first draw, and
         // drawn whole with its base pipeline until then ([`ready`]), which
         // shows (dithered clouds flickering).
-        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        let paused = drawn_retention_paused();
+        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), paused);
         // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
         // is made and kept too, as if a draw had asked for it, under the same
-        // commit guard as the drawn ones and the quad mask variants.
-        let world = !compute
-            && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        // commit/VRAM guard as the drawn ones and the quad mask variants.
+        let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), paused);
         let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
@@ -255,7 +255,7 @@ impl Pending {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
-                refresh_drawn_commit_guard();
+                refresh_drawn_guards();
             }
             let _ = self.made.set(made);
         } else {
@@ -432,6 +432,8 @@ const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
+static DRAWN_VRAM_LOW: AtomicBool = AtomicBool::new(false);
+static DRAWN_VRAM_WARNED: AtomicBool = AtomicBool::new(false);
 
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
     !value.is_some_and(|v| {
@@ -451,6 +453,41 @@ fn keep_drawn_pipelines_enabled() -> bool {
 
 fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
+}
+
+/// Whether GPU VRAM usage has reached the card's target budget, so retaining
+/// additional drawn/quad/world-load pipelines risks spilling into shared RAM
+/// even when a large Windows pagefile still reports ample commit headroom.
+fn drawn_vram_pressure(used_bytes: u64, budget_bytes: u64, target_bytes: u64) -> bool {
+    budget_bytes > 0 && used_bytes >= target_bytes
+}
+
+fn drawn_retention_paused() -> bool {
+    DRAWN_COMMIT_LOW.load(Ordering::Relaxed) || DRAWN_VRAM_LOW.load(Ordering::Relaxed)
+}
+
+fn refresh_drawn_vram_guard() {
+    if DRAWN_VRAM_LOW.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(f) = crate::cardmem::figures()
+        && drawn_vram_pressure(f.used, f.budget, f.target())
+    {
+        DRAWN_VRAM_LOW.store(true, Ordering::Relaxed);
+        if !DRAWN_VRAM_WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                used_mib = f.used >> 20,
+                target_mib = f.target() >> 20,
+                budget_mib = f.budget >> 20,
+                "pipelines: GPU VRAM usage reached card target; pausing drawn-pipeline and quad mask variant retention to avoid shared-memory spill"
+            );
+        }
+    }
+}
+
+fn refresh_drawn_guards() {
+    refresh_drawn_commit_guard();
+    refresh_drawn_vram_guard();
 }
 
 fn refresh_drawn_commit_guard() {
@@ -477,7 +514,7 @@ fn drawn_before(key: &str) -> bool {
     static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     DRAWN
         .get_or_init(|| {
-            refresh_drawn_commit_guard();
+            refresh_drawn_guards();
             let drawn = super::created::drawn();
             tracing::info!(
                 count = drawn.len(),
@@ -549,7 +586,7 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
 }
 
 fn keep_drawn_pipeline(key: &str) -> bool {
-    keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+    keep_drawn_pipelines_enabled() && !drawn_retention_paused() && drawn_before(key)
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -1387,9 +1424,9 @@ fn world_load_admits(p: &Pending) -> bool {
     }
     let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
     if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
-        refresh_drawn_commit_guard();
+        refresh_drawn_guards();
     }
-    if !world_load_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
+    if !world_load_may_mark(marked, drawn_retention_paused()) {
         return false;
     }
     WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed) < WORLD_LOAD_MAX
@@ -1661,6 +1698,9 @@ fn progress() {
                     if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
                         refresh_drawn_commit_guard();
                     }
+                }
+                if keep_drawn_pipelines_enabled() {
+                    refresh_drawn_vram_guard();
                 }
             }
             let waiting = WAITING.load(Ordering::Relaxed);
@@ -2894,6 +2934,14 @@ mod tests {
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+
+        // VRAM pressure guard triggers at or above cardmem target and fails open on zero budget.
+        let budget = 7188u64 << 20;
+        let target = 6739u64 << 20;
+        assert!(!drawn_vram_pressure(target - 1, budget, target));
+        assert!(drawn_vram_pressure(target, budget, target));
+        assert!(drawn_vram_pressure(budget, budget, target));
+        assert!(!drawn_vram_pressure(target, 0, target));
     }
 
     #[test]
