@@ -143,7 +143,6 @@ impl Kind {
 
 struct Heap {
     heap: ID3D12Heap,
-    size: u64,
     free: Free,
     /// Its size ([`heap_size`] or [`TILE_HEAP`] when it was made).
     size: u64,
