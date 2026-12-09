@@ -9453,7 +9453,7 @@ impl Host {
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         if let Some((_, Some(before), _)) = r.shadow.card_sides() {
                             push_unique_uav_barrier(&mut seen, &mut uav_barriers, &r.shadow.buffer);
-                            push_unique_uav_barrier(&mut seen, &mut uav_barriers, before);
+                            push_unique_uav_barrier(&mut seen, &mut uav_barriers, &before);
                         }
                     }
                     list.ResourceBarrier(&uav_barriers);
