@@ -193,14 +193,40 @@ pub fn loop_report() -> bool {
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
 ///   128 a heap handle of a uniform index, and what its index is made
-///   from, made once in a block above the loops and branches that use it
-///   (`127` runs every other pass).
+///   from, made once in a block above the loops and branches that use it.
+///   256 loop-invariant instructions computed once, before their loop.
+///   512 merges contiguous provably non-wrapping scalar `rawBufferLoad.f32`
+///   calls into wide loads.
+///   1024 eliminates or narrows provably redundant `v_mul_legacy_f32`
+///   zero-guards.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(p) = TEST_SHADER_OPT.with(std::cell::Cell::get) {
+        return p;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SHADER_OPT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_SHADER_OPT.with(|c| c.replace(Some(passes)));
+    let _guard = Reset(prev);
+    f()
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or

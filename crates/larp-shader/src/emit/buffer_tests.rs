@@ -1929,4 +1929,117 @@ mod gpu {
             );
         });
     }
+
+    #[test]
+    fn half_conversion_ignores_the_other_half_of_the_register() {
+        // v_and_b32 v0, 0xffff, v1; v_cvt_f32_f16 v0, v0.
+        let shader = build_valu_cs(&[0x1b << 25 | 1 << 9 | 0xff, 0xffff, vop1(0x00b, 0, vgpr(0))]);
+        let cases = [
+            (0x0000, 0.0f32), (0x8000, -0.0), (0x0001, 2.0f32.powi(-24)),
+            (0xbc00, -1.0), (0x7bff, 65504.0), (0x7c00, f32::INFINITY), (0x7e00, f32::NAN),
+        ];
+        let inputs = cases.map(|(low, expected)| [0xa5a5_0000 | low, expected.to_bits(), 0, 0]);
+        run_cases(&shader, &inputs, |backend, [word, expected, ..], got| {
+            if f32::from_bits(expected).is_nan() {
+                assert!(f32::from_bits(got).is_nan(), "{backend}: {word:#x}");
+            } else {
+                assert_eq!(got, expected, "{backend}: {word:#x}");
+            }
+        });
+    }
+
+    /// Shader-level differential equivalence tests for `opt::FINITE_MUL` on both
+    /// the host GPU and WARP: translates real GFX10 compute shaders with
+    /// `FINITE_MUL` disabled vs enabled and verifies bit-for-bit identical
+    /// outputs across `0 * Inf`, `0 * NaN`, `-0.0`, subnormals, finite values,
+    /// and control-flow merges (`Phi`).
+    #[test]
+    fn finite_mul_matches_baseline_bit_for_bit_on_gpu() {
+        use super::super::{bitcode::opt, with_shader_opt};
+
+        const fn vop3(op: u32, vdst: u8, clamp: bool, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+            let w0 = (0xD5u32 << 24)
+                | ((op & 0x3FF) << 16)
+                | ((clamp as u32) << 15)
+                | (vdst as u32);
+            let w1 = (src0 as u32 & 0x1FF)
+                | ((src1 as u32 & 0x1FF) << 9)
+                | ((src2 as u32 & 0x1FF) << 18);
+            [w0, w1]
+        }
+        const fn vop2(op: u32, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+            ((op & 0x3F) << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+        }
+
+        let cases: &[[u32; 4]] = &[
+            [0x0000_0000, 0x7F80_0000, 0, 0], // (+0.0, +Inf)
+            [0x0000_0000, 0xFF80_0000, 0, 0], // (+0.0, -Inf)
+            [0x0000_0000, 0x7FC0_0000, 0, 0], // (+0.0, qNaN)
+            [0x8000_0000, 0x7F80_0000, 0, 0], // (-0.0, +Inf)
+            [0x8000_0000, 0x4000_0000, 0, 0], // (-0.0, +2.0) -> legacy_mul must give +0.0
+            [0x0000_0000, 0xC000_0000, 0, 0], // (+0.0, -2.0) -> legacy_mul must give +0.0
+            [0x3F00_0000, 0x7F80_0000, 0, 0], // (0.5, +Inf)
+            [0x3F00_0000, 0x7FC0_0000, 0, 0], // (0.5, qNaN)
+            [0x3F80_0000, 0x8000_0000, 0, 0], // (1.0, -0.0)
+            [0xBF80_0000, 0xBF00_0000, 0, 0], // (-1.0, -0.5)
+            [0x0000_0001, 0x7F80_0000, 0, 0], // (f32 subnormal, +Inf)
+            [0x3F00_0000, 0x3E80_0000, 1, 0], // (0.5, 0.25, branch=1)
+            [0x0000_0000, 0x7F80_0000, 1, 0], // (+0.0, +Inf, branch=1)
+        ];
+
+        let mut s1 = Vec::new();
+        s1.extend(vop3(0x103, 3, true, vgpr(1), 128, 0));
+        s1.extend(vop3(0x103, 4, true, vgpr(2), 128, 0));
+        s1.push(vop2(0x07, 0, vgpr(3), 4));
+
+        let mut s2 = Vec::new();
+        s2.extend(vop3(0x103, 3, true, vgpr(1), 128, 0));
+        s2.extend(vop3(0x140, 0, false, vgpr(3), vgpr(2), 242));
+
+        let s3 = vec![vop2(0x07, 0, vgpr(1), 2)];
+
+        let mut s4 = Vec::new();
+        s4.push(vop1(0x002, 0, vgpr(3)));
+        s4.push(0xBF00_0000 | (128u32 << 8));
+        s4.push(0xBF85_0002);
+        s4.push(vop1(0x001, 4, vgpr(2)));
+        s4.push(0xBF82_0002);
+        s4.extend(vop3(0x103, 4, true, vgpr(1), 128, 0));
+        s4.push(vop2(0x07, 0, vgpr(4), 1));
+
+        for (name, body, expect_smaller) in [
+            ("both_saturate", s1, true),
+            ("one_sided_mad", s2, true),
+            ("unknown_unknown", s3, false),
+            ("phi_merge", s4, false),
+        ] {
+            let base_sh = with_shader_opt(opt::ALL & !opt::FINITE_MUL, || build_valu_cs(&body));
+            let opt_sh = with_shader_opt(opt::ALL, || build_valu_cs(&body));
+            if expect_smaller {
+                assert!(
+                    opt_sh.dxil.len() < base_sh.dxil.len(),
+                    "{name}: FINITE_MUL DXIL ({}) should be smaller than baseline ({})",
+                    opt_sh.dxil.len(),
+                    base_sh.dxil.len()
+                );
+            }
+            let mut base_out: Vec<(String, [u32; 4], u32)> = Vec::new();
+            run_cases(&base_sh, cases, |backend, case, got| {
+                base_out.push((backend.to_string(), case, got));
+            });
+            let mut idx = 0usize;
+            run_cases(&opt_sh, cases, |backend, case, got| {
+                let (ref b2, c2, want) = base_out[idx];
+                idx += 1;
+                assert_eq!(backend, b2);
+                assert_eq!(case, c2);
+                let both_nan = f32::from_bits(got).is_nan() && f32::from_bits(want).is_nan();
+                assert!(
+                    got == want || both_nan,
+                    "{name} ({backend}): mismatch on ({:#010x}, {:#010x}, {}): got {got:#010x}, want {want:#010x}",
+                    case[0], case[1], case[2]
+                );
+            });
+        }
+    }
 }
