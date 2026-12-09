@@ -68,6 +68,8 @@ fn source_commit() {
 mod shader_sources;
 #[path = "build_support/dxc_path.rs"]
 mod dxc_path;
+#[path = "build_support/shader_defines.rs"]
+mod shader_defines;
 use shader_sources::source_files;
 
 fn main() {
@@ -217,12 +219,10 @@ fn replacements() {
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
     let stamp = out.with_extension("defines");
-    let mut defines: Vec<&str> = Vec::new();
-    if std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some() {
-        defines.push("-DLARP_RT_COUNTS");
-    }
-    let defines_stamp = defines.join("\n");
-    let same_defines = std::fs::read_to_string(&stamp).is_ok_and(|s| s == defines_stamp);
+    let defines = shader_defines::defines(std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some());
+    let defines_stamp = shader_defines::stamp(&defines);
+    let previous = std::fs::read_to_string(&stamp).ok();
+    let same_defines = shader_defines::same(&defines, previous.as_deref());
     if !same_defines {
         let _ = std::fs::remove_file(&stamp);
     }
