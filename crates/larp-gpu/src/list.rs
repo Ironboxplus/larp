@@ -1083,6 +1083,42 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// D3D12 resource states that perform only reads (never writes). A buffer
+/// transition whose before and after states are both non-zero subsets of this
+/// mask is a pure read-to-read transition and needs no UAV barrier on host
+/// buffers kept in `COMMON`.
+const KNOWN_READ_ONLY_STATES: u32 = 0x1 // VERTEX_AND_CONSTANT_BUFFER
+    | 0x2 // INDEX_BUFFER
+    | 0x20 // DEPTH_READ
+    | 0x40 // NON_PIXEL_SHADER_RESOURCE
+    | 0x80 // PIXEL_SHADER_RESOURCE
+    | 0x200 // INDIRECT_ARGUMENT
+    | 0x800 // COPY_SOURCE
+    | 0x2000 // RESOLVE_SOURCE
+    | 0x0100_0000; // SHADING_RATE_SOURCE
+
+/// Whether a legacy barrier `b` naming a title buffer requires a fallback
+/// global UAV barrier on the host.
+fn buffer_barrier_needs_uav(b: &Barrier) -> bool {
+    const BEGIN_ONLY: u32 = 1;
+    match b.kind {
+        1 => false,
+        0 => {
+            if b.flags & BEGIN_ONLY != 0 {
+                return false;
+            }
+            let before = (b.second >> 32) as u32;
+            let after = b.last as u32;
+            let pure_read = before != 0
+                && after != 0
+                && (before & !KNOWN_READ_ONLY_STATES) == 0
+                && (after & !KNOWN_READ_ONLY_STATES) == 0;
+            !pure_read
+        }
+        _ => true,
+    }
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
@@ -1096,10 +1132,17 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .filter_map(|b| host_barrier(list, b))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        // a barrier on one waits for earlier shader writes unless it is a
+        // split begin-only half, pure read-to-read transition, or already
+        // covered by a global UAV barrier in the same batch.
+        let has_global_uav = host.iter().any(|h| h.kind == 2 && h.first.is_null());
+        if !has_global_uav
+            && barriers.iter().any(|b| {
+                !b.first.is_null()
+                    && buffer_barrier_needs_uav(b)
+                    && crate::resource::buffer_bytes(b.first).is_some()
+            })
+        {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
@@ -3219,5 +3262,42 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
+    }
+
+    #[test]
+    fn buffer_barrier_skips_read_only_and_split_begin_transitions() {
+        let transition = |flags: u32, before: u32, after: u32| Barrier {
+            kind: 0,
+            flags,
+            first: std::ptr::dangling(),
+            second: u64::from(before) << 32,
+            last: u64::from(after),
+        };
+        const GENERIC_READ: u32 = 0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800;
+        const UAV: u32 = 0x8;
+        const COPY_DEST: u32 = 0x400;
+        const NON_PIXEL_SRV: u32 = 0x40;
+        const COPY_SRC: u32 = 0x800;
+
+        // Pure read-to-read transitions need no UAV barrier.
+        assert!(!buffer_barrier_needs_uav(&transition(0, GENERIC_READ, NON_PIXEL_SRV)));
+        assert!(!buffer_barrier_needs_uav(&transition(0, NON_PIXEL_SRV, COPY_SRC)));
+        assert!(!buffer_barrier_needs_uav(&transition(0, 0x1, 0x200)));
+
+        // Split BEGIN_ONLY never emits a barrier; END_ONLY keeps write barriers.
+        assert!(!buffer_barrier_needs_uav(&transition(1, UAV, NON_PIXEL_SRV)));
+        assert!(buffer_barrier_needs_uav(&transition(2, UAV, NON_PIXEL_SRV)));
+
+        // Any write state, COMMON (0), or unknown/Xbox state bit keeps the UAV barrier.
+        assert!(buffer_barrier_needs_uav(&transition(0, UAV, NON_PIXEL_SRV)));
+        assert!(buffer_barrier_needs_uav(&transition(0, NON_PIXEL_SRV, UAV)));
+        assert!(buffer_barrier_needs_uav(&transition(0, COPY_DEST, GENERIC_READ)));
+        assert!(buffer_barrier_needs_uav(&transition(0, 0, NON_PIXEL_SRV)));
+        assert!(buffer_barrier_needs_uav(&transition(0, NON_PIXEL_SRV, 0)));
+        assert!(buffer_barrier_needs_uav(&transition(0, 0x8000_0000, NON_PIXEL_SRV)));
+
+        // Aliasing never needs a UAV barrier; explicit UAV always does.
+        assert!(!buffer_barrier_needs_uav(&Barrier { kind: 1, flags: 0, first: std::ptr::dangling(), second: 0, last: 0 }));
+        assert!(buffer_barrier_needs_uav(&Barrier { kind: 2, flags: 0, first: std::ptr::dangling(), second: 0, last: 0 }));
     }
 }
