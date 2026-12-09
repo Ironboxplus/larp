@@ -593,7 +593,13 @@ pub(crate) fn fill(shadow: &Arc<Shadow>, direct: Option<Direct>) -> bool {
         let _ = FED.set(shadow.clone());
         if let Some(direct) = direct {
             *CARDS_OWN.write().unwrap_or_else(|e| e.into_inner()) = feed.cards_own.clone();
-            feeder::start(start, end, direct.0 as usize);
+            #[cfg(feature = "diagnostics")]
+            let start_feeder = !check_on();
+            #[cfg(not(feature = "diagnostics"))]
+            let start_feeder = true;
+            if start_feeder {
+                feeder::start(start, end, direct.0 as usize);
+            }
             let _ = DIRECT.set(direct);
         }
         RANGE[0].store(start as u64, Ordering::Release);
@@ -927,12 +933,17 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    // Hold `CARDS_OWN` for writing so any feeder partition finishes its cut
-    // and writes before the new card-owned ranges take effect.
+    // Drain any pre-flip dirty blocks under the old `CARDS_OWN` ranges before
+    // locking `FEED` / `CARDS_OWN.write()` (must happen before `CARDS_OWN.write()`
+    // to avoid self-deadlocking against `feeder::pass_locked()`'s read lock).
+    feeder_flush();
+    // Enforce single lock order `FEED -> CARDS_OWN` matching `fill()`.
+    let mut f = feed();
     let mut own_guard = CARDS_OWN.write().unwrap_or_else(|e| e.into_inner());
     *own_guard = joined.clone();
-    feed().cards_own = joined;
+    f.cards_own = joined;
     drop(own_guard);
+    drop(f);
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -1828,7 +1839,7 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let n = |v: u64| v as f64 / frames;
-    if DIRECT.get().is_some() {
+    if feeder::get().is_some() {
         let pieces: u64 = (0..EVENTS).map(|e| c[2 * e]).sum();
         let bytes: u64 = (0..EVENTS).map(|e| c[2 * e + 1]).sum();
         if crate::cardzones::times() {

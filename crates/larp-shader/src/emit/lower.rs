@@ -2335,9 +2335,17 @@ pub fn host_float_bits() -> u32 {
     let bits = *ASKED.get_or_init(|| {
         std::env::var("LARP_HOST_FLOAT").ok().and_then(|v| {
             let s = v.trim();
-            if s == "0" || s.eq_ignore_ascii_case("off") {
+            if s == "0"
+                || s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("false")
+                || s.eq_ignore_ascii_case("no")
+            {
                 Some(0)
-            } else if s == "1" || s.eq_ignore_ascii_case("on") {
+            } else if s == "1"
+                || s.eq_ignore_ascii_case("on")
+                || s.eq_ignore_ascii_case("true")
+                || s.eq_ignore_ascii_case("yes")
+            {
                 Some(0b111)
             } else {
                 s.parse::<u32>().ok().map(|b| b & 0b111)

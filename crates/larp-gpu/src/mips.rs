@@ -1933,9 +1933,9 @@ pub(crate) fn kept_bytes() -> u64 {
 pub(crate) fn submission() {
     let seq = COMPACT_LOOKS.fetch_add(1, Relaxed);
     let cadence = compact_cadence(COMPACT_BACKOFF.load(Relaxed), crate::cardmem::last_figures());
-    let next = COMPACT_NEXT.load(Relaxed);
-    let compaction = seq >= next
-        && COMPACT_NEXT.compare_exchange(next, seq.saturating_add(cadence), Relaxed, Relaxed).is_ok();
+    let last = COMPACT_LAST.load(Relaxed);
+    let compaction = (last == u64::MAX || seq.saturating_sub(last) >= cadence)
+        && COMPACT_LAST.compare_exchange(last, seq, Relaxed, Relaxed).is_ok();
     {
         let mut due = COMPACT_DUE.lock().unwrap_or_else(|e| e.into_inner());
         due.0 = true;
@@ -2032,7 +2032,7 @@ const COMPACT_MAX_BACKOFF: u64 = 256;
 const COMPACT_MOST_REFUSED: u32 = 4;
 
 static COMPACT_LOOKS: AtomicU64 = AtomicU64::new(0);
-static COMPACT_NEXT: AtomicU64 = AtomicU64::new(0);
+static COMPACT_LAST: AtomicU64 = AtomicU64::new(u64::MAX);
 static COMPACT_BACKOFF: AtomicU64 = AtomicU64::new(1);
 /// Since the start: textures moved and their bytes, kept ones dropped from
 /// sparse heaps, moves refused.
@@ -2122,9 +2122,6 @@ fn compact_look() {
             let prev = COMPACT_BACKOFF.load(Relaxed).clamp(1, COMPACT_MAX_BACKOFF);
             let next_backoff = prev.saturating_mul(4).min(COMPACT_MAX_BACKOFF);
             COMPACT_BACKOFF.store(next_backoff, Relaxed);
-            let cadence = compact_cadence(next_backoff, crate::cardmem::last_figures());
-            let now = COMPACT_LOOKS.load(Relaxed);
-            COMPACT_NEXT.store(now.saturating_add(cadence), Relaxed);
         }
         return;
     }

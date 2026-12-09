@@ -221,7 +221,12 @@ impl Feeder {
             }
         } else {
             count(FLUSHES + 1, 1);
-            while self.sweep() {}
+            // A single full sweep acquires every partition lock once and drains
+            // every dirty word marked before `flush()` began (either flushed
+            // directly here or already claimed and fenced by the feeder thread
+            // before this sweep acquired that partition's lock), without
+            // livelocking against concurrent next-frame announcements.
+            self.sweep();
         }
         count(FLUSH_NS, waited.elapsed().as_nanos() as u64);
     }

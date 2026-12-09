@@ -63,7 +63,8 @@ use super::{
     V, for_each_operand, pred, successors,
 };
 use crate::emit::shader::{
-    CONSTANTS_REACH, ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES,
+    CONSTANTS_REACH, ROOT_CBV_SPACE, SHIFT_STRUCTURE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
+    SLOT_TABLES,
 };
 
 /// Dead-code elimination.
@@ -1310,7 +1311,7 @@ impl Module {
             return u32::MAX;
         }
         if self.host_table_slot(v) == Some(SLOT_SHIFTS) {
-            return 12;
+            return SHIFT_STRUCTURE;
         }
         let V::Inst(i) = v else {
             return u32::MAX;
@@ -3172,6 +3173,13 @@ impl Module {
             Op::Bin(Bin::SDiv, _, d) => {
                 self.int_k(*d).is_some_and(|(bits, k)| k != 0 && signed(bits, k) != -1)
             }
+            Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr, _, amount) => {
+                every
+                    || self
+                        .int_k(*amount)
+                        .zip(self.int_bits(inst.ty))
+                        .is_some_and(|((_, k), bits)| k < u64::from(bits))
+            }
             Op::Bin(..)
             | Op::Cast(..)
             | Op::Cmp(..)
@@ -3851,6 +3859,16 @@ impl Module {
                 no_nan: false,
                 no_neg_zero: false,
             };
+            fn ftz_widen(mut self) -> Self {
+                if self.lo > 0.0 && self.lo < f32::MIN_POSITIVE {
+                    self.lo = 0.0;
+                }
+                if self.hi < 0.0 && self.hi > -f32::MIN_POSITIVE {
+                    self.hi = 0.0;
+                    self.no_neg_zero = false;
+                }
+                self
+            }
             fn exact_bits(bits: u32) -> Self {
                 let x = f32::from_bits(bits);
                 if x.is_nan() {
@@ -3861,7 +3879,8 @@ impl Module {
                         no_neg_zero: true,
                     }
                 } else {
-                    // Under host FTZ, negative subnormals can flush to `-0.0`.
+                    // Under host FTZ, negative subnormals can flush to `-0.0`
+                    // and positive subnormals can flush to `+0.0`.
                     let no_neg_zero =
                         bits != 0x8000_0000 && !(x < 0.0 && x > -f32::MIN_POSITIVE);
                     Self {
@@ -3870,6 +3889,7 @@ impl Module {
                         no_nan: true,
                         no_neg_zero,
                     }
+                    .ftz_widen()
                 }
             }
             fn is_finite(self) -> bool {
@@ -3925,6 +3945,7 @@ impl Module {
         };
 
         let mul_bound = |a: FBound, b: FBound| -> FBound {
+            let (a, b) = (a.ftz_widen(), b.ftz_widen());
             if !(a.is_finite() && b.is_finite()) {
                 return FBound::UNKNOWN;
             }
@@ -3941,13 +3962,14 @@ impl Module {
                     || hi <= -f32::MIN_POSITIVE
                     || (!a.can_be_neg() && !b.can_be_neg())
                     || (a.hi < 0.0 && b.hi < 0.0);
-                FBound { lo, hi, no_nan: true, no_neg_zero }
+                FBound { lo, hi, no_nan: true, no_neg_zero }.ftz_widen()
             } else {
                 FBound::UNKNOWN
             }
         };
 
         let add_bound = |a: FBound, b: FBound| -> FBound {
+            let (a, b) = (a.ftz_widen(), b.ftz_widen());
             if !(a.is_finite() && b.is_finite()) {
                 return FBound::UNKNOWN;
             }
@@ -3961,7 +3983,7 @@ impl Module {
                 let no_neg_zero = lo >= f32::MIN_POSITIVE
                     || hi <= -f32::MIN_POSITIVE
                     || (lo >= 0.0 && (a.no_neg_zero || b.no_neg_zero));
-                FBound { lo, hi, no_nan: true, no_neg_zero }
+                FBound { lo, hi, no_nan: true, no_neg_zero }.ftz_widen()
             } else {
                 FBound::UNKNOWN
             }
@@ -3980,9 +4002,37 @@ impl Module {
                 Some((_, 36)) => false,
                 _ => return None,
             };
+            let matches_arg = |iv: V, fv: V| -> bool {
+                if let (Some((32, ibits)), Some(fbits)) = (m.int_k(iv), m.float_bits_k(fv)) {
+                    return ibits as u32 == fbits;
+                }
+                let V::Inst(bi) = iv else { return false };
+                matches!(m.insts[bi as usize].op, Op::Cast(Cast::Bitcast, src) if src == fv)
+            };
+            let want_sign_op = if is_max { Bin::And } else { Bin::Or };
             let t_ok = match t {
-                V::Inst(ti) => matches!(m.insts[ti as usize].op, Op::Cast(Cast::Bitcast, _)),
-                _ => matches!(m.float_bits_k(t), Some(0 | 0x8000_0000)),
+                V::Inst(ti) => {
+                    if let Op::Cast(Cast::Bitcast, V::Inst(si)) = m.insts[ti as usize].op
+                        && let Op::Bin(op, sa, sb) = m.insts[si as usize].op
+                        && op == want_sign_op
+                    {
+                        (matches_arg(sa, fargs[1]) && matches_arg(sb, fargs[2]))
+                            || (matches_arg(sa, fargs[2]) && matches_arg(sb, fargs[1]))
+                    } else {
+                        false
+                    }
+                }
+                _ => {
+                    let bits = m.float_bits_k(t);
+                    if is_max {
+                        bits == Some(0)
+                    } else {
+                        bits == Some(0)
+                            || (bits == Some(0x8000_0000)
+                                && (m.float_bits_k(fargs[1]) == Some(0x8000_0000)
+                                    || m.float_bits_k(fargs[2]) == Some(0x8000_0000)))
+                    }
+                }
             };
             if !t_ok {
                 return None;
@@ -4008,13 +4058,6 @@ impl Module {
                 m2
             } else {
                 return None;
-            };
-            let matches_arg = |iv: V, fv: V| -> bool {
-                if let (Some((32, ibits)), Some(fbits)) = (m.int_k(iv), m.float_bits_k(fv)) {
-                    return ibits as u32 == fbits;
-                }
-                let V::Inst(bi) = iv else { return false };
-                matches!(m.insts[bi as usize].op, Op::Cast(Cast::Bitcast, src) if src == fv)
             };
             let matched = if let V::Inst(oi) = inner
                 && let Op::Bin(Bin::Or, ia, ib) = m.insts[oi as usize].op
@@ -4108,8 +4151,8 @@ impl Module {
                             mul_bound(get_bound(self, &bounds, *a), get_bound(self, &bounds, *b))
                         }
                         Op::Bin(Bin::SDiv, a, b) => {
-                            let ba = get_bound(self, &bounds, *a);
-                            let bb = get_bound(self, &bounds, *b);
+                            let ba = get_bound(self, &bounds, *a).ftz_widen();
+                            let bb = get_bound(self, &bounds, *b).ftz_widen();
                             if ba.is_finite() && bb.is_finite() && bb.is_nonzero() {
                                 let corners = [
                                     f64::from(ba.lo) / f64::from(bb.lo),
@@ -4123,7 +4166,7 @@ impl Module {
                                     let no_neg_zero = lo >= f32::MIN_POSITIVE
                                         || hi <= -f32::MIN_POSITIVE
                                         || (!ba.can_be_neg() && bb.lo > 0.0);
-                                    FBound { lo, hi, no_nan: true, no_neg_zero }
+                                    FBound { lo, hi, no_nan: true, no_neg_zero }.ftz_widen()
                                 } else {
                                     FBound::UNKNOWN
                                 }
@@ -4221,7 +4264,7 @@ impl Module {
                                     }
                                 }
                                 ("dx.op.unary.f32", Some(24)) if args.len() == 2 => {
-                                    let a = get_bound(self, &bounds, args[1]);
+                                    let a = get_bound(self, &bounds, args[1]).ftz_widen();
                                     if a.is_finite() && a.lo >= 0.0 {
                                         FBound {
                                             lo: a.lo.sqrt(),
@@ -4229,6 +4272,7 @@ impl Module {
                                             no_nan: true,
                                             no_neg_zero: a.no_neg_zero,
                                         }
+                                        .ftz_widen()
                                     } else {
                                         FBound::UNKNOWN
                                     }
@@ -4879,12 +4923,18 @@ mod tests {
             let mut kept = build_random_module(seed);
             kept.optimise(ALL);
             let mut fresh = build_random_module(seed);
-            let effects = fresh.effects();
+            let mut effects = fresh.effects();
             let mut dead_clean = false;
+            let mut licm_loops = true;
+            let mut licm_cheap = FxHashMap::<usize, usize>::default();
             for _ in 0..4 {
-                let mut changed = fresh.merge(ALL, &effects, &mut None);
+                let mut changed = fresh.hoist_handles();
+                changed |= fresh.merge(ALL, &effects, &mut None);
                 changed |= fresh.retype_float_phis();
                 let pruned = fresh.prune();
+                if pruned {
+                    licm_loops = true;
+                }
                 changed |= pruned;
                 if changed {
                     dead_clean = false;
@@ -4900,9 +4950,24 @@ mod tests {
                     dead_clean = false;
                 }
                 changed |= simplified;
+                if licm_loops {
+                    match fresh.licm(&effects, &mut licm_cheap) {
+                        Some(moved) => changed |= moved,
+                        None => licm_loops = false,
+                    }
+                }
                 if !changed {
                     break;
                 }
+            }
+            if fresh.coalesce_raw_loads() {
+                dead_clean = false;
+                effects = fresh.effects();
+                fresh.merge(ALL, &effects, &mut None);
+            }
+            if fresh.simplify_legacy_mul() {
+                dead_clean = false;
+                fresh.merge(ALL, &effects, &mut None);
             }
             if !dead_clean {
                 fresh.drop_dead_insts(&effects);
