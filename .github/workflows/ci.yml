@@ -196,7 +196,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/shader-replace
-          key: dxc-shaders-${{ runner.os }}-${{ steps.dxc-id.outputs.hash }}-${{ hashFiles('shaders/**', 'apps/larp/build.rs', 'apps/larp/build_support/**') }}
+          key: dxc-shaders-test-${{ runner.os }}-${{ steps.dxc-id.outputs.hash }}-${{ hashFiles('shaders/**', 'apps/larp/build.rs', 'apps/larp/build_support/**') }}
 
       - name: Refresh cached shader mtimes after checkout
         if: steps.filter.outputs.code_changed == 'true' && steps.shader-cache.outputs.cache-hit == 'true'
@@ -312,7 +312,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/shader-replace
-          key: dxc-shaders-${{ runner.os }}-${{ steps.dxc-id.outputs.hash }}-${{ hashFiles('shaders/**', 'apps/larp/build.rs', 'apps/larp/build_support/**') }}
+          key: dxc-shaders-release-${{ runner.os }}-${{ steps.dxc-id.outputs.hash }}-${{ hashFiles('shaders/**', 'apps/larp/build.rs', 'apps/larp/build_support/**') }}
 
       - name: Refresh cached shader mtimes after checkout
         if: steps.filter.outputs.code_changed == 'true' && steps.shader-cache.outputs.cache-hit == 'true'
