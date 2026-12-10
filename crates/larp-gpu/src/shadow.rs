@@ -149,6 +149,10 @@ pub(crate) struct Shadow {
     /// Legacy-created `GPU_UPLOAD`/CVV (`direct`) and `CreateReservedResource`
     /// (`pieces`) buffers keep this `false` and fall back to `Wait::CopyBefore`.
     enhanced_barriers: bool,
+    /// Whether `buffer` was placed inside the aliased pool heap (`crate::poolheap`),
+    /// where another resource can share physical heap pages so targeted buffer
+    /// barriers on `buffer` alone would not order aliasing neighbors.
+    pooled: bool,
     /// Of a buffer object's or a taken buffer's copy: `buffer` lies in card
     /// memory the CPU maps, mapped here for the copy's life. Its uploads
     /// write the bytes there, with no copy on the copy queue
@@ -2180,6 +2184,7 @@ impl Shadow {
             held: Default::default(),
             slab: None,
             enhanced_barriers: false,
+            pooled: false,
             direct: None,
         }
     }
@@ -2221,18 +2226,19 @@ impl Shadow {
     /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
+        let pool_placed = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
             let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
             if buffer.is_none() {
                 crate::poolheap::refused();
             }
             buffer
         });
+        let is_pooled = pool_placed.is_some();
         // A taken buffer not in the alias pool: in card memory the CPU maps
         // where the host has it, so its uploads are written with no copies.
         let taken = !window && crate::regions::in_taken(start as usize, len as usize);
         let mut direct = None;
-        let pooled = pooled.or_else(|| {
+        let pooled = pool_placed.or_else(|| {
             if !taken {
                 return None;
             }
@@ -2265,6 +2271,7 @@ impl Shadow {
         shadow.slab = slab;
         shadow.taken = taken;
         shadow.enhanced_barriers = direct.is_none();
+        shadow.pooled = is_pooled;
         shadow.direct = direct;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -2299,6 +2306,11 @@ impl Shadow {
     /// `D3D12_BUFFER_BARRIER`s on `ID3D12GraphicsCommandList7`.
     pub(crate) fn enhanced_barriers(&self) -> bool {
         self.enhanced_barriers
+    }
+
+    /// Whether `self.buffer` was placed in the aliased pool heap (`crate::poolheap`).
+    pub(crate) fn pooled(&self) -> bool {
+        self.pooled
     }
 
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the
@@ -2442,9 +2454,24 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
+        let mut slab = None;
         let (buffer, direct) = match direct_buffer(size) {
             Some(made) => made,
-            None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None),
+            None => {
+                let host = host()?;
+                let placed = crate::ownedslab::place(size).and_then(|(heap, offset, placed)| {
+                    let buffer = host
+                        .owned_title_buffer(size, Some((&heap, offset)))
+                        .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+                    slab = Some(placed);
+                    Some(buffer)
+                });
+                let buffer = match placed {
+                    Some(buffer) => buffer,
+                    None => host.owned_title_buffer(size, None)?,
+                };
+                (buffer, None)
+            }
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -2452,6 +2479,8 @@ impl Shadow {
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
+        shadow.enhanced_barriers = direct.is_none();
+        shadow.slab = slab;
         shadow.direct = direct;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -4425,6 +4454,44 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         .map(|(k, e)| (k.0, e.end - k.0))
 }
 
+/// Returns the sole non-pooled, enhanced-barrier-native `Shadow` currently
+/// backing `[address, address + len)` when it is guaranteed that no other
+/// registered `Shadow` overlaps `[address, address + len)` and no aliasing
+/// resource shares its backing memory. Does not allocate a new `Shadow`.
+pub(crate) fn scoped_buffer_for(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if address == 0 || len == 0 {
+        return None;
+    }
+    let end = address.checked_add(len)?;
+    if crate::pieces::holds(address, len) {
+        return None;
+    }
+    let map = buffers();
+    let (key, from, until) = holding_span(&map, address, end)?;
+    if from > address || until < end {
+        return None;
+    }
+    if map.range((address, 0)..(end, 0)).any(|(k, _)| *k != key) {
+        return None;
+    }
+    let entry = &map[&key];
+    if entry.object.as_ref().is_some_and(|o| !o.in_class()) {
+        return None;
+    }
+    let shadow = entry.shadow.as_ref()?;
+    if !shadow.enhanced_barriers()
+        || shadow.pooled()
+        || shadow.card.is_some()
+        || shadow.lines.is_some()
+        || shadow.fed
+        || shadow.start > address
+        || shadow.start.saturating_add(shadow.len) < end
+    {
+        return None;
+    }
+    Some(shadow.clone())
+}
+
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
@@ -5119,7 +5186,20 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
-    let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+    let host = host()?;
+    let mut slab = None;
+    let placed = crate::ownedslab::place_shared(size).and_then(|(heap, offset, placed)| {
+        let (buffer, data) = host
+            .shared_buffer_from(&heap, offset, size)
+            .filter(|(buffer, _)| crate::poolheap::hold(buffer, &heap))?;
+        crate::host::note_buffer("shared", &buffer, size);
+        slab = Some(placed);
+        Some((buffer, data))
+    });
+    let (buffer, data) = match placed {
+        Some(made) => made,
+        None => host.shared_buffer(crate::hostmem::Pool::Copies, size)?,
+    };
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     let (buffer, card) = match card_for(size) {
         Some(on_card) => {
@@ -5146,6 +5226,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
         tracing::trace!(start = format_args!("{start:#x}"), len, "host copy: a buffer's made");
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.slab = slab;
     // A small one in the PC's memory alone: counted alive until its drop.
     if card.is_none() && size < CARD_LEAST {
         SMALL[0].fetch_add(1, Ordering::Relaxed);

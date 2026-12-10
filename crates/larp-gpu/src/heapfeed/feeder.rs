@@ -28,6 +28,9 @@ use super::*;
 const SHIFT: u32 = 8;
 /// Partitions of the words, one writer each at a time.
 const PARTS: usize = 8;
+/// Parallel feeder workers draining disjoint partition subsets (`p % WORKERS`).
+/// Two threads overlap PCIe write-combined bursts without saturating CPU cores.
+const WORKERS: usize = 2;
 
 pub(super) struct Feeder {
     /// The heap's range in title memory, and the mapping's address of its
@@ -39,12 +42,12 @@ pub(super) struct Feeder {
     cards: &'static std::sync::RwLock<Vec<(usize, usize)>>,
     dirty: Box<[AtomicU64]>,
     locks: [Mutex<()>; PARTS],
-    /// Count of dirty words currently non-zero (plus any in-flight `mark`
-    /// probes before their rollback); guaranteed `>= 0` and `> 0` whenever
-    /// any dirty word is non-zero.
-    pending: std::sync::atomic::AtomicIsize,
-    sleeping: AtomicBool,
-    thread: OnceLock<std::thread::Thread>,
+    /// Per-worker count of dirty words currently non-zero (plus any in-flight
+    /// `mark` probes before their rollback); guaranteed `>= 0` and `> 0`
+    /// whenever any dirty word in worker `i`'s partitions is non-zero.
+    pending: [std::sync::atomic::AtomicIsize; WORKERS],
+    sleeping: [AtomicBool; WORKERS],
+    threads: [OnceLock<std::thread::Thread>; WORKERS],
 }
 
 static FEEDER: OnceLock<Feeder> = OnceLock::new();
@@ -55,20 +58,24 @@ pub(super) fn get() -> Option<&'static Feeder> {
 
 /// The feeder over the heap `[hs, he)` mapped at `base`, made before the
 /// direct feed is published ([`fill`] stores [`DIRECT`] after this),
-/// so every announcement the direct feed takes marks. Its thread, when it
-/// can be made; without it each submission writes all that is marked.
+/// so every announcement the direct feed takes marks. Its worker threads, when
+/// they can be made; without them each submission writes all that is marked.
 pub(super) fn start(hs: usize, he: usize, base: usize) {
     if FEEDER.set(Feeder::new(hs, he, base, &CARDS_OWN)).is_err() {
         return;
     }
-    let spawned = std::thread::Builder::new().name("larp-heapfeeder".into()).spawn(|| {
-        if let Some(f) = FEEDER.get() {
-            let _ = f.thread.set(std::thread::current());
-            f.run();
+    for worker in 0..WORKERS {
+        let spawned = std::thread::Builder::new()
+            .name(format!("larp-heapfeeder-{worker}"))
+            .spawn(move || {
+                if let Some(f) = FEEDER.get() {
+                    let _ = f.threads[worker].set(std::thread::current());
+                    f.run_worker(worker);
+                }
+            });
+        if spawned.is_err() {
+            tracing::warn!(worker, "the fed graphics heap: a feeder thread could not be made; submissions write the announced blocks");
         }
-    });
-    if spawned.is_err() {
-        tracing::warn!("the fed graphics heap: the feeder's thread could not be made; submissions write the announced blocks");
     }
 }
 
@@ -81,9 +88,9 @@ impl Feeder {
             cards,
             dirty: (0..(he - hs).div_ceil(1 << SHIFT).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             locks: [const { Mutex::new(()) }; PARTS],
-            pending: std::sync::atomic::AtomicIsize::new(0),
-            sleeping: AtomicBool::new(false),
-            thread: OnceLock::new(),
+            pending: [const { std::sync::atomic::AtomicIsize::new(0) }; WORKERS],
+            sleeping: [const { AtomicBool::new(false) }; WORKERS],
+            threads: [const { OnceLock::new() }; WORKERS],
         }
     }
 
@@ -92,25 +99,26 @@ impl Feeder {
         let (mut blk, last) = ((from - self.hs) >> SHIFT, (to - 1 - self.hs) >> SHIFT);
         while blk <= last {
             let w = blk / 64;
+            let worker = (w % PARTS) % WORKERS;
             let lo = blk % 64;
             let hi = (last - w * 64).min(63);
             let n = hi - lo + 1;
             let mask = if n == 64 { !0 } else { ((1u64 << n) - 1) << lo };
-            // Pre-increment `pending` before publishing the dirty bits so a
+            // Pre-increment `pending[worker]` before publishing the dirty bits so a
             // concurrent claim can never drive `pending` negative or mask
             // another dirty word from `flush()`.
-            self.pending.fetch_add(1, Ordering::SeqCst);
+            self.pending[worker].fetch_add(1, Ordering::SeqCst);
             // Always the read-modify-write, never a load first: the title's
             // stores before it must be visible to whoever clears the bit
             // and reads them (a load would let them sit in the store buffer).
             if self.dirty[w].fetch_or(mask, Ordering::SeqCst) == 0 {
-                if self.sleeping.swap(false, Ordering::SeqCst) {
-                    if let Some(t) = self.thread.get() {
+                if self.sleeping[worker].swap(false, Ordering::SeqCst) {
+                    if let Some(t) = self.threads[worker].get() {
                         t.unpark();
                     }
                 }
             } else {
-                self.pending.fetch_sub(1, Ordering::SeqCst);
+                self.pending[worker].fetch_sub(1, Ordering::SeqCst);
             }
             blk = w * 64 + hi + 1;
         }
@@ -119,6 +127,7 @@ impl Feeder {
     /// Partition `p`'s marked blocks written; its lock held by the caller.
     /// Whether it found any.
     fn pass_locked(&self, p: usize) -> bool {
+        let worker = p % WORKERS;
         let mut any = false;
         let mut w = p;
         while w < self.dirty.len() {
@@ -128,7 +137,7 @@ impl Feeder {
                     w += PARTS;
                     continue;
                 }
-                self.pending.fetch_sub(1, Ordering::SeqCst);
+                self.pending[worker].fetch_sub(1, Ordering::SeqCst);
                 any = true;
                 // Held over the cut and the writes, as an announcement held
                 // it before ([`super::CARDS_OWN`]).
@@ -180,6 +189,17 @@ impl Feeder {
         any
     }
 
+    fn sweep_worker(&self, worker: usize) -> bool {
+        let mut any = false;
+        let mut p = worker;
+        while p < PARTS {
+            let _held = self.locks[p].lock().unwrap_or_else(|e| e.into_inner());
+            any |= self.pass_locked(p);
+            p += WORKERS;
+        }
+        any
+    }
+
     fn sweep(&self) -> bool {
         let mut any = false;
         for (p, lock) in self.locks.iter().enumerate() {
@@ -189,33 +209,33 @@ impl Feeder {
         any
     }
 
-    fn run(&self) {
+    fn run_worker(&self, worker: usize) {
         loop {
-            if self.pending.load(Ordering::SeqCst) > 0 {
+            if self.pending[worker].load(Ordering::SeqCst) > 0 {
                 let busy = std::time::Instant::now();
-                self.sweep();
+                self.sweep_worker(worker);
                 count(FEEDER_NS, busy.elapsed().as_nanos() as u64);
                 continue;
             }
-            self.sleeping.store(true, Ordering::SeqCst);
-            if self.pending.load(Ordering::SeqCst) > 0 {
-                self.sleeping.store(false, Ordering::SeqCst);
+            self.sleeping[worker].store(true, Ordering::SeqCst);
+            if self.pending[worker].load(Ordering::SeqCst) > 0 {
+                self.sleeping[worker].store(false, Ordering::SeqCst);
                 continue;
             }
             std::thread::park_timeout(std::time::Duration::from_millis(5));
-            self.sleeping.store(false, Ordering::SeqCst);
+            self.sleeping[worker].store(false, Ordering::SeqCst);
         }
     }
 
     /// Ahead of a host submission's lists: back once every block marked
     /// before it is in the card buffer. What is still marked it writes
-    /// itself, partition by partition beside the feeder; with nothing marked
+    /// itself, partition by partition beside the feeders; with nothing marked
     /// it only waits for writes under way (each partition's lock taken once).
     pub(super) fn flush(&self) {
         let waited = std::time::Instant::now();
-        let backlog = self.pending.load(Ordering::SeqCst);
+        let has_backlog = self.pending.iter().any(|p| p.load(Ordering::SeqCst) > 0);
         count(FLUSHES, 1);
-        if backlog <= 0 {
+        if !has_backlog {
             for lock in &self.locks {
                 drop(lock.lock().unwrap_or_else(|e| e.into_inner()));
             }
@@ -223,7 +243,7 @@ impl Feeder {
             count(FLUSHES + 1, 1);
             // A single full sweep acquires every partition lock once and drains
             // every dirty word marked before `flush()` began (either flushed
-            // directly here or already claimed and fenced by the feeder thread
+            // directly here or already claimed and fenced by a feeder thread
             // before this sweep acquired that partition's lock), without
             // livelocking against concurrent next-frame announcements.
             self.sweep();
@@ -316,10 +336,31 @@ mod tests {
         f.mark(f.hs + 63 * 256, f.hs + 65 * 256 + 1);
         assert_eq!(f.dirty[0].load(Ordering::Relaxed), 0b11 | 1 << 63);
         assert_eq!(f.dirty[1].load(Ordering::Relaxed), 0b11);
-        assert_eq!(f.pending.load(Ordering::Relaxed), 2);
+        assert_eq!(f.pending.iter().map(|p| p.load(Ordering::Relaxed)).sum::<isize>(), 2);
         f.flush();
         assert!(f.dirty.iter().all(|d| d.load(Ordering::Relaxed) == 0));
-        assert_eq!(f.pending.load(Ordering::Relaxed), 0);
+        assert_eq!(f.pending.iter().map(|p| p.load(Ordering::Relaxed)).sum::<isize>(), 0);
+    }
+
+    #[test]
+    fn two_feeder_workers_drain_disjoint_partitions_completely() {
+        let len = 64 * 256 * 16;
+        let title = atomics(len, |i| ((i * 7) % 251) as u8 + 1);
+        let card = atomics(len, |_| 0);
+        let hs = title.as_ptr() as usize;
+        let f = Feeder::new(hs, hs + len, card.as_ptr() as usize, cards(Vec::new()));
+        f.mark(hs, hs + len);
+        assert!(f.pending[0].load(Ordering::Relaxed) > 0);
+        assert!(f.pending[1].load(Ordering::Relaxed) > 0);
+        assert!(f.sweep_worker(0));
+        assert_eq!(f.pending[0].load(Ordering::Relaxed), 0);
+        assert!(f.pending[1].load(Ordering::Relaxed) > 0);
+        assert!(f.sweep_worker(1));
+        assert_eq!(f.pending[1].load(Ordering::Relaxed), 0);
+        assert!(f.dirty.iter().all(|d| d.load(Ordering::Relaxed) == 0));
+        for i in 0..len {
+            assert_eq!(card[i].load(Ordering::Relaxed), title[i].load(Ordering::Relaxed));
+        }
     }
 
     /// With no feeder thread, a submission's flush writes everything marked;

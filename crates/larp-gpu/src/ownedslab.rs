@@ -70,7 +70,12 @@ struct Counts {
     kept: AtomicU64,
 }
 
-static COUNTS: Counts = Counts {
+static DEFAULT_COUNTS: Counts = Counts {
+    live: AtomicU64::new(0),
+    kept: AtomicU64::new(0),
+};
+
+static SHARED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
@@ -141,24 +146,11 @@ struct Slabs<H> {
 }
 
 impl<H: Clone> Slabs<H> {
-    #[cfg(test)]
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        self.place_with(size, DEFAULT_POLICY, |_| make())
-    }
-
-    /// A heap and an offset in it, never placed before, for a buffer of
-    /// `size` bytes, made by `make` if the last does not hold it; `None`
-    /// for a copy to commit on its own.
-    fn place_with(
-        &mut self,
-        size: u64,
-        policy: Policy,
-        make: impl FnOnce(u64) -> Option<H>,
-    ) -> Option<(H, u64, Placed)> {
-        if size == 0 || size > LARGEST {
-            return None;
-        }
-        let bytes = size.next_multiple_of(ALIGN);
+    /// Tries to place `bytes` (already aligned to `ALIGN`) in the current heap.
+    /// Returns `Ok(Some(...))` on hit, `Ok(None)` when `may_grow_with` forbids
+    /// a new heap (leaving `self.now` intact), or `Err(())` when the caller
+    /// should create a new heap outside the lock.
+    fn try_place_or_need_heap(&mut self, bytes: u64, policy: Policy) -> Result<Option<(H, u64, Placed)>, ()> {
         let counts = self.counts;
         if let Some(n) = self.now.as_mut()
             && let Some((at, end)) = fit_in(n.next, bytes, n.heap_bytes)
@@ -169,17 +161,44 @@ impl<H: Clone> Slabs<H> {
                 book: n.book.clone(),
                 bytes,
             };
-            return Some((n.heap.clone(), at, placed));
+            return Ok(Some((n.heap.clone(), at, placed)));
         }
-        // The last heap is let go here: the copies in it hold it.
-        self.now = None;
         if !may_grow_with(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, policy) {
-            return None;
+            return Ok(None);
         }
-        let heap = make(policy.heap)?;
+        Err(())
+    }
+
+    /// Re-checks `self.now` and `may_grow_with` under lock after an unlocked
+    /// `make()`, installing `heap` only if still needed and within the bound.
+    /// Returns any discarded or replaced heap for drop outside the lock.
+    fn install_and_place(
+        &mut self,
+        bytes: u64,
+        policy: Policy,
+        heap: H,
+    ) -> (Option<(H, u64, Placed)>, Option<H>, Option<Now<H>>) {
+        let counts = self.counts;
+        if let Some(n) = self.now.as_mut()
+            && let Some((at, end)) = fit_in(n.next, bytes, n.heap_bytes)
+        {
+            n.next = end;
+            counts.live.fetch_add(bytes, Relaxed);
+            let placed = Placed {
+                book: n.book.clone(),
+                bytes,
+            };
+            return (Some((n.heap.clone(), at, placed)), Some(heap), None);
+        }
+        if !may_grow_with(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, policy) {
+            return (None, Some(heap), None);
+        }
+        let Some((at, end)) = fit_in(0, bytes, policy.heap) else {
+            return (None, Some(heap), None);
+        };
+        let old_now = self.now.take();
         counts.kept.fetch_add(policy.heap, Relaxed);
         let book = Arc::new(Book { counts, heap_bytes: policy.heap });
-        let (at, end) = fit_in(0, bytes, policy.heap)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -191,34 +210,136 @@ impl<H: Clone> Slabs<H> {
             next: end,
             book,
         });
-        Some((heap, at, placed))
+        (Some((heap, at, placed)), None, old_now)
+    }
+
+    #[cfg(test)]
+    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+        self.place_with(size, DEFAULT_POLICY, |_| make())
+    }
+
+    #[cfg(test)]
+    fn place_with(
+        &mut self,
+        size: u64,
+        policy: Policy,
+        make: impl FnOnce(u64) -> Option<H>,
+    ) -> Option<(H, u64, Placed)> {
+        if size == 0 || size > LARGEST {
+            return None;
+        }
+        let bytes = size.next_multiple_of(ALIGN);
+        match self.try_place_or_need_heap(bytes, policy) {
+            Ok(hit) => hit,
+            Err(()) => {
+                let heap = make(policy.heap)?;
+                self.install_and_place(bytes, policy, heap).0
+            }
+        }
     }
 }
 
-static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
-    counts: &COUNTS,
+fn place_unlocked<H: Clone>(
+    slabs: &Mutex<Slabs<H>>,
+    size: u64,
+    policy: Policy,
+    make: impl FnOnce(u64) -> Option<H>,
+) -> Option<(H, u64, Placed)> {
+    if size == 0 || size > LARGEST {
+        return None;
+    }
+    let bytes = size.next_multiple_of(ALIGN);
+    {
+        let mut guard = slabs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(hit) = guard.try_place_or_need_heap(bytes, policy) {
+            return hit;
+        }
+    }
+    // Create the slab heap outside the lock so concurrent recording threads
+    // never stall on kernel `CreateHeap`, then re-check `now` and `may_grow`.
+    let heap = make(policy.heap)?;
+    let (res, unused, old_now) = {
+        let mut guard = slabs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.install_and_place(bytes, policy, heap)
+    };
+    drop(unused);
+    drop(old_now);
+    res
+}
+
+static DEFAULT_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+    counts: &DEFAULT_COUNTS,
     now: None,
 });
 
-/// A heap and an offset in it, never placed before, for a buffer of
-/// `size` bytes, and the place to keep with the copy; `None` for a copy to
+static SHARED_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+    counts: &SHARED_COUNTS,
+    now: None,
+});
+
+/// A device-local heap and an offset in it, never placed before, for a buffer
+/// of `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     let policy = policy_for(crate::cardmem::share_pool());
-    SLABS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place_with(size, policy, make)
+    place_unlocked(&DEFAULT_SLABS, size, policy, make_default)
 }
 
-fn make(heap_bytes: u64) -> Option<ID3D12Heap> {
-    let host = crate::host::host()?;
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: heap_bytes,
-        Properties: D3D12_HEAP_PROPERTIES {
+/// A CPU-visible `WRITE_BACK` L0 heap and an offset in it, never placed before,
+/// for a mirrored buffer of `size` bytes; `None` to commit on its own.
+pub(crate) fn place_shared(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    let policy = policy_for(crate::cardmem::share_pool());
+    place_unlocked(&SHARED_SLABS, size, policy, make_shared)
+}
+
+static DEFAULT_SAID: std::sync::Once = std::sync::Once::new();
+static SHARED_SAID: std::sync::Once = std::sync::Once::new();
+
+fn make_default(heap_bytes: u64) -> Option<ID3D12Heap> {
+    make_heap(
+        heap_bytes,
+        D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
         },
+        crate::residency::Priority::Elevated,
+        &DEFAULT_COUNTS,
+        &DEFAULT_SAID,
+        "host copies of memory the GPU owns",
+    )
+}
+
+fn make_shared(heap_bytes: u64) -> Option<ID3D12Heap> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0,
+    };
+    make_heap(
+        heap_bytes,
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        },
+        crate::residency::Priority::Low,
+        &SHARED_COUNTS,
+        &SHARED_SAID,
+        "host copies of mirrored buffers (shared)",
+    )
+}
+
+fn make_heap(
+    heap_bytes: u64,
+    properties: D3D12_HEAP_PROPERTIES,
+    priority: crate::residency::Priority,
+    counts: &Counts,
+    said: &'static std::sync::Once,
+    label: &'static str,
+) -> Option<ID3D12Heap> {
+    let host = crate::host::host()?;
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: heap_bytes,
+        Properties: properties,
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
@@ -226,20 +347,19 @@ fn make(heap_bytes: u64) -> Option<ID3D12Heap> {
     // SAFETY: plain creation.
     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.as_ref().ok().and(heap) else {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(error = ?made.err(), "host copies: no heap to place them in: each is made on its own (said once)")
+        said.call_once(|| {
+            tracing::warn!(error = ?made.err(), "host copies: no heap to place them in ({label}): each is made on its own (said once)")
         });
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
-    crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
-    crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
+    crate::residency::set_heap(&host.device, &heap, priority);
+    crate::host::name(&heap, || label.to_owned());
     tracing::debug!(
         heap_mb = heap_bytes >> 20,
-        live_mb = COUNTS.live.load(Relaxed) >> 20,
-        kept_mb = (COUNTS.kept.load(Relaxed) + heap_bytes) >> 20,
-        "host copies: a heap made for copies of memory the GPU owns"
+        live_mb = counts.live.load(Relaxed) >> 20,
+        kept_mb = (counts.kept.load(Relaxed) + heap_bytes) >> 20,
+        "host copies: a heap made ({label})"
     );
     Some(heap)
 }
@@ -391,5 +511,44 @@ mod tests {
                 + LOW_VRAM_POLICY.heap;
             assert!(kept <= ceiling, "low-vram kept {kept} exceeded ceiling {ceiling} (most {most})");
         }
+    }
+
+    #[test]
+    fn concurrent_unlocked_create_reuses_winning_heap_and_keeps_now_when_capped() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> { counts: c, now: None });
+        let mut g = slabs.lock().unwrap();
+        assert!(g.try_place_or_need_heap(ALIGN, DEFAULT_POLICY).is_err());
+        drop(g);
+
+        let mut g = slabs.lock().unwrap();
+        let (first, unused1, _) = g.install_and_place(ALIGN, DEFAULT_POLICY, 101);
+        let first = first.unwrap();
+        assert_eq!((first.0, first.1), (101, 0));
+        assert!(unused1.is_none());
+
+        let (second, unused2, _) = g.install_and_place(ALIGN, DEFAULT_POLICY, 202);
+        let second = second.unwrap();
+        assert_eq!((second.0, second.1), (101, ALIGN));
+        assert_eq!(unused2, Some(202));
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+    }
+
+    #[test]
+    fn slabs_mutex_is_released_across_heap_creation() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> { counts: c, now: None });
+        let placed = place_unlocked(&slabs, ALIGN, LOW_VRAM_POLICY, |_| {
+            assert!(slabs.try_lock().is_ok(), "SLABS mutex must not be held during CreateHeap");
+            Some(42)
+        })
+        .unwrap();
+        assert_eq!((placed.0, placed.1), (42, 0));
+        assert_eq!(c.live.load(Relaxed), ALIGN);
+        assert_eq!(c.kept.load(Relaxed), LOW_VRAM_POLICY.heap);
+        drop(placed);
+        slabs.lock().unwrap().now = None;
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), 0);
     }
 }

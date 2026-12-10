@@ -62,6 +62,7 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
+    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     let (Some(to), Some(from)) = (
         crate::resource::host_resource(placed),
         crate::resource::host_resource(source),
@@ -158,11 +159,16 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let first = list.first_use(placed as usize);
     // Copied at the list's first use of the view and again after a write
     // of the source in the list (its last use is then another than this
-    // read). The copy stands where the title reads the view: the source in
-    // a layout shaders read it in, which holds a copy's read
-    // (`crate::barriers`); the view's own texture is one the title does
-    // not track, in the common layout, which holds the copy's write.
-    let written = crate::resource::host_copy(source).is_some_and(|copy| list.uses(source, &copy, COPY_SOURCE));
+    // read). The copy stands where the title reads the view: the source is
+    // bracketed into COPY_SOURCE where its current layout does not already
+    // hold it (`crate::barriers::bracket_copy_source_now`); the view's own
+    // texture is one the title does not track, in the common layout, which
+    // holds the copy's write.
+    let source_host = crate::resource::host_copy(source);
+    let written = source_host.as_ref().is_some_and(|copy| {
+        let state = if copy.rest().is_some() { COPY_SOURCE } else { NON_PIXEL_SHADER_RESOURCE };
+        list.uses(source, copy, state)
+    });
     if !first && !written {
         return true;
     }
@@ -224,8 +230,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             ),
         );
     }
-    // SAFETY: an open list and live resources; the buffer is as big as
-    // the footprints and rests in the common state between copies.
+    let (to_copy, back) = source_host
+        .as_ref()
+        .map_or_else(Default::default, |copy| crate::barriers::bracket_copy_source_now(list, copy));
+    crate::barriers::record_textures(&list.list, &to_copy);
+    // SAFETY: an open list and live resources; `from` is bracketed into
+    // COPY_SOURCE where needed, and the buffer is as big as the footprints
+    // and rests in the common state between copies.
     unsafe {
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
@@ -241,6 +252,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+    }
+    crate::barriers::record_textures(&list.list, &back);
+    if let Some(copy) = source_host {
+        list.hold(Box::new(copy));
     }
     list.keep(&through.buffer);
     true

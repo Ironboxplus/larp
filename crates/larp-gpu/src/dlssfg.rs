@@ -927,18 +927,35 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
-    let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
+    let (Some(depth_host), Some(vectors_host)) = (crate::resource::host_copy(d.depth), crate::resource::host_copy(d.vectors)) else {
         return;
     };
+    let (depth, vectors) = (&depth_host.texture, &vectors_host.texture);
     let Some(copies) = input_copies(depth, vectors) else { return };
+    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     const COPY_SOURCE: u32 = 0x800;
-    crate::list::uses(list, d.depth, COPY_SOURCE);
-    crate::list::uses(list, d.vectors, COPY_SOURCE);
+    list.uses(
+        d.depth,
+        &depth_host,
+        if depth_host.rest().is_some() { COPY_SOURCE } else { NON_PIXEL_SHADER_RESOURCE },
+    );
+    list.uses(
+        d.vectors,
+        &vectors_host,
+        if vectors_host.rest().is_some() { COPY_SOURCE } else { NON_PIXEL_SHADER_RESOURCE },
+    );
     crate::cardzones::own(list, CARD_INPUTS);
-    // SAFETY: an open host list; the title's two textures in the layouts
-    // it hands them to its upscaler in, which shaders read and so a copy
-    // may (`crate::barriers`); our two, which every list leaves in their
-    // state of rest.
+    let (mut to_copy, mut back) = crate::barriers::bracket_copy_source_now(list, &depth_host);
+    if !Arc::ptr_eq(&depth_host, &vectors_host) {
+        let (vec_to, vec_back) = crate::barriers::bracket_copy_source_now(list, &vectors_host);
+        to_copy.extend(vec_to);
+        back.extend(vec_back);
+    }
+    crate::barriers::record_textures(&list.list, &to_copy);
+    // SAFETY: an open host list; the title's two textures are bracketed into
+    // `LAYOUT_COPY_SOURCE` where their current layouts do not already hold
+    // `ACCESS_COPY_SOURCE`; our two, which every list leaves in their state
+    // of rest.
     unsafe {
         list.list.ResourceBarrier(&[
             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -951,6 +968,9 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
         ]);
     }
+    crate::barriers::record_textures(&list.list, &back);
+    list.hold(Box::new(depth_host));
+    list.hold(Box::new(vectors_host));
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
     let inputs = Inputs {

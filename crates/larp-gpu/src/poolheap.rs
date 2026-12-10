@@ -321,10 +321,10 @@ fn allow_overlap_bytes_with(
 fn allow_overlap_bytes(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b: u64) -> u64 {
     static ALLOW_PARTIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let allow_partial = *ALLOW_PARTIAL.get_or_init(|| {
-        std::env::var("LARP_ALIAS_PARTIAL_OVERLAP")
+        !std::env::var("LARP_ALIAS_PARTIAL_OVERLAP")
             .ok()
             .as_deref()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
     });
     allow_overlap_bytes_with(common, bytes_a, size_a, bytes_b, size_b, allow_partial)
 }

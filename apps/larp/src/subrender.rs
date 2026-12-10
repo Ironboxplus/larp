@@ -740,13 +740,18 @@ fn asked(most: usize) -> Option<usize> {
 /// instructions would keep an address this aims elsewhere) and before the
 /// title runs.
 pub fn recording_threads(blake3_hex: &str, base: usize) {
-    let keep_async = std::env::var("LARP_SUBRENDER_ASYNC_COMPUTE").ok().as_deref().is_some_and(|v| {
-        let v = v.trim();
-        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-    });
+    let explicit_more_workers = std::env::var("LARP_SUBRENDER_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .is_some_and(|n| n > BUILT);
+    let keep_async = match std::env::var("LARP_SUBRENDER_ASYNC_COMPUTE").ok().as_deref().map(str::trim) {
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => false,
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes") => true,
+        _ => !explicit_more_workers,
+    };
     if keep_async {
         tracing::info!(
-            "recording threads: LARP_SUBRENDER_ASYNC_COMPUTE=1 — keeping the title's {BUILT} recording threads so native async compute stays within its 12-slot track limit"
+            "recording threads: keeping the title's {BUILT} recording threads so native async compute stays within its 12-slot track limit (set LARP_SUBRENDER_ASYNC_COMPUTE=0 to expand workers)"
         );
         return;
     }
