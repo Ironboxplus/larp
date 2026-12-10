@@ -372,6 +372,7 @@ jobs:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
       CARGO_INCREMENTAL: 0
+      CARGO_LLVM_COV_TARGET_DIR: target
     steps:
       - uses: actions/checkout@v4
         with:
@@ -465,94 +466,101 @@ jobs:
         if: steps.filter.outputs.code_changed == 'true'
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force -Path coverage | Out-Null
           cargo llvm-cov --workspace --no-report
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo llvm-cov report --lcov --output-path coverage/lcov.info
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo llvm-cov report --json --summary-only --output-path coverage/summary.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Publish per-crate and critical-module coverage summary
         if: steps.filter.outputs.code_changed == 'true'
-        shell: bash
+        shell: pwsh
         run: |
-          python3 - <<'PY'
-          import json, os
+          $data = Get-Content -Raw -Path coverage/summary.json | ConvertFrom-Json
+          $entry = $data.data[0]
+          $totals = $entry.totals
+          $files = @($entry.files)
 
-          with open("coverage/summary.json", "r", encoding="utf-8") as f:
-              data = json.load(f)
+          $critical = @(
+            'crates/larp-shader/src/emit/lower.rs',
+            'crates/larp-shader/src/emit/bitcode/opt.rs',
+            'crates/larp-shader/src/emit/shader.rs',
+            'crates/larp-gpu/src/draw.rs',
+            'crates/larp-gpu/src/pipeline/host.rs',
+            'crates/larp-gpu/src/pipeline/make.rs',
+            'crates/larp-gpu/src/rt.rs',
+            'crates/larp-gpu/src/shadow.rs'
+          )
+          $crates = @{}
+          $critRows = @{}
 
-          entry = data["data"][0]
-          totals = entry["totals"]
-          files = entry.get("files", [])
+          foreach ($item in $files) {
+            $p = ($item.filename -replace '\\', '/')
+            $s = $item.summary
+            $lc = [int64]$s.lines.covered; $lt = [int64]$s.lines.count
+            $fc = [int64]$s.functions.covered; $ft = [int64]$s.functions.count
+            $rc = [int64]$s.regions.covered; $rt = [int64]$s.regions.count
 
-          crates = {}
-          critical = [
-              "crates/larp-shader/src/emit/lower.rs",
-              "crates/larp-shader/src/emit/bitcode/opt.rs",
-              "crates/larp-shader/src/emit/shader.rs",
-              "crates/larp-gpu/src/draw.rs",
-              "crates/larp-gpu/src/pipeline/host.rs",
-              "crates/larp-gpu/src/pipeline/make.rs",
-              "crates/larp-gpu/src/rt.rs",
-              "crates/larp-gpu/src/shadow.rs",
-          ]
-          crit_rows = {}
+            $parts = $p.Split('/')
+            $crate = 'other'
+            foreach ($marker in @('crates', 'apps')) {
+              $idx = [Array]::IndexOf($parts, $marker)
+              if ($idx -ge 0 -and ($idx + 1) -lt $parts.Length) {
+                $crate = "$marker/$($parts[$idx + 1])"
+                break
+              }
+            }
+            if (-not $crates.ContainsKey($crate)) {
+              $crates[$crate] = [int64[]]@(0, 0, 0, 0, 0, 0)
+            }
+            $c = $crates[$crate]
+            $c[0] += $lc; $c[1] += $lt; $c[2] += $fc; $c[3] += $ft; $c[4] += $rc; $c[5] += $rt
 
-          for item in files:
-              p = item["filename"].replace("\\", "/")
-              s = item["summary"]
-              lc, lt = s["lines"]["covered"], s["lines"]["count"]
-              fc, ft = s["functions"]["covered"], s["functions"]["count"]
-              rc, rt = s["regions"]["covered"], s["regions"]["count"]
-              parts = p.split("/")
-              crate = "other"
-              for marker in ("crates", "apps"):
-                  if marker in parts:
-                      idx = parts.index(marker)
-                      if idx + 1 < len(parts):
-                          crate = f"{marker}/{parts[idx + 1]}"
-                          break
-              c = crates.setdefault(crate, [0, 0, 0, 0, 0, 0])
-              c[0] += lc; c[1] += lt; c[2] += fc; c[3] += ft; c[4] += rc; c[5] += rt
-              for rel in critical:
-                  if p.endswith(rel):
-                      crit_rows[rel] = (lc, lt, fc, ft, rc, rt)
+            foreach ($rel in $critical) {
+              if ($p.EndsWith($rel)) {
+                $critRows[$rel] = [int64[]]@($lc, $lt, $fc, $ft, $rc, $rt)
+              }
+            }
+          }
 
-          def pct(a, b):
-              return f"{(100.0 * a / b):.2f}%" if b else "n/a"
+          function Format-Pct([int64]$a, [int64]$b) {
+            if ($b -le 0) { return 'n/a' }
+            return ('{0:N2}%' -f (100.0 * $a / $b))
+          }
 
-          lines = [
-              "## Workspace Code Coverage (llvm-cov)",
-              "",
-              f"- **Total Lines**: `{totals['lines']['covered']}/{totals['lines']['count']}` ({totals['lines']['percent']:.2f}%)",
-              f"- **Total Functions**: `{totals['functions']['covered']}/{totals['functions']['count']}` ({totals['functions']['percent']:.2f}%)",
-              f"- **Total Regions**: `{totals['regions']['covered']}/{totals['regions']['count']}` ({totals['regions']['percent']:.2f}%)",
-              "",
-              "### By Crate",
-              "| Crate | Lines | Functions | Regions |",
-              "|---|---:|---:|---:|",
-          ]
-          for k in sorted(crates):
-              lc, lt, fc, ft, rc, rt = crates[k]
-              lines.append(f"| `{k}` | {lc}/{lt} ({pct(lc, lt)}) | {fc}/{ft} ({pct(fc, ft)}) | {rc}/{rt} ({pct(rc, rt)}) |")
+          $lines = [System.Collections.Generic.List[string]]::new()
+          $lines.Add('## Workspace Code Coverage (llvm-cov)')
+          $lines.Add('')
+          $lines.Add(('- **Total Lines**: `{0}/{1}` ({2:N2}%)' -f $totals.lines.covered, $totals.lines.count, $totals.lines.percent))
+          $lines.Add(('- **Total Functions**: `{0}/{1}` ({2:N2}%)' -f $totals.functions.covered, $totals.functions.count, $totals.functions.percent))
+          $lines.Add(('- **Total Regions**: `{0}/{1}` ({2:N2}%)' -f $totals.regions.covered, $totals.regions.count, $totals.regions.percent))
+          $lines.Add('')
+          $lines.Add('### By Crate')
+          $lines.Add('| Crate | Lines | Functions | Regions |')
+          $lines.Add('|---|---:|---:|---:|')
+          foreach ($k in ($crates.Keys | Sort-Object)) {
+            $c = $crates[$k]
+            $lines.Add(('| `{0}` | {1}/{2} ({3}) | {4}/{5} ({6}) | {7}/{8} ({9}) |' -f $k, $c[0], $c[1], (Format-Pct $c[0] $c[1]), $c[2], $c[3], (Format-Pct $c[2] $c[3]), $c[4], $c[5], (Format-Pct $c[4] $c[5])))
+          }
+          $lines.Add('')
+          $lines.Add('### Critical GPU / Shader Modules')
+          $lines.Add('| Module | Lines | Functions | Regions |')
+          $lines.Add('|---|---:|---:|---:|')
+          foreach ($rel in $critical) {
+            if ($critRows.ContainsKey($rel)) {
+              $c = $critRows[$rel]
+              $lines.Add(('| `{0}` | {1}/{2} ({3}) | {4}/{5} ({6}) | {7}/{8} ({9}) |' -f $rel, $c[0], $c[1], (Format-Pct $c[0] $c[1]), $c[2], $c[3], (Format-Pct $c[2] $c[3]), $c[4], $c[5], (Format-Pct $c[4] $c[5])))
+            }
+          }
 
-          lines.extend([
-              "",
-              "### Critical GPU / Shader Modules",
-              "| Module | Lines | Functions | Regions |",
-              "|---|---:|---:|---:|",
-          ])
-          for rel in critical:
-              if rel in crit_rows:
-                  lc, lt, fc, ft, rc, rt = crit_rows[rel]
-                  lines.append(f"| `{rel}` | {lc}/{lt} ({pct(lc, lt)}) | {fc}/{ft} ({pct(fc, ft)}) | {rc}/{rt} ({pct(rc, rt)}) |")
-
-          md = "\n".join(lines) + "\n"
-          print(md)
-          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-          if summary_path:
-              with open(summary_path, "a", encoding="utf-8") as out:
-                  out.write(md)
-          PY
+          $md = ($lines -join "`n") + "`n"
+          Write-Host $md
+          if ($env:GITHUB_STEP_SUMMARY) {
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $md -Encoding utf8
+          }
 
       - name: Upload coverage artifacts (14-day retention)
         if: steps.filter.outputs.code_changed == 'true'

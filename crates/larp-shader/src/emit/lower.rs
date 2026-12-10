@@ -3496,8 +3496,21 @@ impl<'a> Lower<'a> {
             // each host wave on its own, with no barrier but the console's ([`super::by_hash::OWN_BARRIERS`])
             let own_barriers = own_barriers.is_some() && LOCAL_WAVES.get();
             // Code reading other lanes needs the console's wave size and
-            // lane order; so do lane masks read as numbers, and LDS shared
-            // within one wave, where the console compiler leaves out barriers.
+            // lane order; so do lane masks read as numbers, untracked scalar
+            // lane masks in `v_cndmask_b32`, and LDS shared within one wave,
+            // where the console compiler leaves out barriers.
+            let untracked_cndmask = |i: &Inst| {
+                i.name() == "v_cndmask_b32"
+                    && matches!(
+                        &i.fields,
+                        Fields::Valu(v)
+                            if matches!(
+                                v.src.get(2),
+                                Some(&Operand::Scalar { code, .. })
+                                    if i.read(Reg::S(code)).is_some_and(|m| !x.st.masks.contains_key(&m))
+                            )
+                    )
+            };
             console_lanes = insts().any(|i| {
                 let n = i.name();
                 implicit_derivatives(n)
@@ -3507,6 +3520,7 @@ impl<'a> Lower<'a> {
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
+                    || untracked_cndmask(i)
             }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty();
@@ -3529,6 +3543,7 @@ impl<'a> Lower<'a> {
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                         || n.starts_with("ds_permute")
                         || reads_mask_as_data(x.st, i)
+                        || untracked_cndmask(i)
                 }) || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
                 if !crosses && (s.lds_dwords == 0 || group <= 32) {
