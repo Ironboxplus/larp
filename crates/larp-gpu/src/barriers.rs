@@ -308,14 +308,15 @@ fn written_layout(layout: u32) -> bool {
 
 /// Whether `LAYOUT_SHADER_RESOURCE` stays intact instead of being widened to
 /// `LAYOUT_GENERIC_READ | ACCESS_COPY_SOURCE` (`LARP_KEEP_SRV_LAYOUT`, default
-/// on; set to `0`/`off`/`false`/`no` to restore legacy widening).
+/// off because cross-list copies in `dlssfg` / `texture::alias` rely on
+/// `GENERIC_READ` holding `COPY_SOURCE`; set to `1`/`on`/`true`/`yes` to opt in).
 pub(crate) fn keep_srv_layout_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("LARP_KEEP_SRV_LAYOUT")
+        std::env::var("LARP_KEEP_SRV_LAYOUT")
             .ok()
             .as_deref()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
     })
 }
 
@@ -526,7 +527,7 @@ pub(crate) fn bracket_copy_source_now(
     list: &HostList,
     copy: &std::sync::Arc<crate::resource::HostTexture>,
 ) -> (Vec<Texture>, Vec<Texture>) {
-    if copy.rest().is_some() {
+    if !keep_srv_layout_on() || copy.rest().is_some() {
         return (Vec::new(), Vec::new());
     }
     let mut there = Vec::new();
@@ -535,7 +536,7 @@ pub(crate) fn bracket_copy_source_now(
         if holds(layout, ACCESS_COPY_SOURCE) {
             continue;
         }
-        let from_layout = if holds(layout, ACCESS_SHADER_RESOURCE) {
+        let from_layout = if layout == LAYOUT_DEPTH_STENCIL_READ || holds(layout, ACCESS_SHADER_RESOURCE) {
             layout
         } else {
             LAYOUT_SHADER_RESOURCE
@@ -909,6 +910,12 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                         {
                             *pairs.entry(g).or_insert(0) += 1;
                             *objects.entry(r.resource).or_insert(0) += 1;
+                        }
+                        if !g.known() {
+                            #[cfg(feature = "diagnostics")]
+                            stats::add(stats::UNKNOWN_VALUES, 1);
+                            read.keep(FULL);
+                            continue;
                         }
                         if g.sync[0] == SYNC_NONE {
                             read.dropped[0] += 1;
@@ -1385,7 +1392,7 @@ pub(crate) fn clamp_before(list: &HostList, resource: &ID3D12Resource, src_enhan
             if src_enhanced {
                 "wait (ours, before a clamp): buffer sync ALL>COMPUTE_SHADING access COMMON>SHADER_RESOURCE".to_owned()
             } else {
-                "wait (ours, before a clamp): global sync ALL>COMPUTE_SHADING access COMMON>SHADER_RESOURCE".to_owned()
+                "wait (ours, before a clamp): global sync ALL>COMPUTE_SHADING access COMMON>COMMON".to_owned()
             }
         });
         recorded(list, stats::SITE_CLAMP_AFTER);
@@ -1401,7 +1408,7 @@ pub(crate) fn clamp_before(list: &HostList, resource: &ID3D12Resource, src_enhan
     } else {
         let g = Global {
             sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
-            access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
         };
         record(&list.list7, &[g], &[], &[]);
     }
@@ -2153,6 +2160,31 @@ mod tests {
         assert!(r.orders_indirect);
         assert_eq!(r.kept.len(), 1);
         assert_eq!(r.kept[0].sync, [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT]);
+
+        // Clamp fallback global barrier must stay valid under D3D12 global barrier rules (ID 1331).
+        let clamp_fallback = Global {
+            sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        assert!(clamp_fallback.global_takes());
+        assert!(!Global {
+            sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+        }
+        .global_takes());
+
+        // Unknown sync/access bits in GROUP_BUFFER must promote to FULL, never pass through.
+        let unknown = [BufferRecord {
+            sync: [0x8000_0000, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE],
+            resource: 0,
+            offset: 0,
+            size: u64::MAX,
+        }];
+        let ugroup = Group { kind: GROUP_BUFFER, count: 1, records: unknown.as_ptr().cast() };
+        let mut ur = Read::default();
+        read(1, std::ptr::from_ref(&ugroup).cast(), &mut ur);
+        assert_eq!(ur.kept, vec![FULL]);
         assert_eq!(r.kept[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT]);
     }
 

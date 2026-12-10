@@ -3328,23 +3328,29 @@ impl Module {
             Op::Select(cond, t, f) => {
                 let is_in_heap_offset = |c: V, arm: V| -> bool {
                     let V::Inst(ci) = c else { return false };
-                    let Op::Cmp(pred::NE, lhs, rhs) = self.insts[ci as usize].op else {
-                        return false;
+                    let entry = match self.insts[ci as usize].op {
+                        Op::Cmp(pred::SLT, lhs, rhs) if self.int_k(rhs) == Some((32, 0)) => lhs,
+                        Op::Cmp(pred::SGT, lhs, rhs) if self.int_k(lhs) == Some((32, 0)) => rhs,
+                        Op::Cmp(pred::NE, lhs, rhs) => {
+                            let flag = if self.int_k(rhs) == Some((32, 0)) {
+                                lhs
+                            } else if self.int_k(lhs) == Some((32, 0)) {
+                                rhs
+                            } else {
+                                return false;
+                            };
+                            let V::Inst(fi) = flag else { return false };
+                            let Op::Bin(Bin::LShr, entry, top) = self.insts[fi as usize].op else {
+                                return false;
+                            };
+                            if self.int_k(top) != Some((32, 31)) {
+                                return false;
+                            }
+                            entry
+                        }
+                        _ => return false,
                     };
-                    let flag = if self.int_k(rhs) == Some((32, 0)) {
-                        lhs
-                    } else if self.int_k(lhs) == Some((32, 0)) {
-                        rhs
-                    } else {
-                        return false;
-                    };
-                    let V::Inst(fi) = flag else { return false };
-                    let Op::Bin(Bin::LShr, entry, top) = self.insts[fi as usize].op else {
-                        return false;
-                    };
-                    if self.int_k(top) != Some((32, 31))
-                        || self.host_table_slot(entry) != Some(SLOT_TABLES)
-                    {
+                    if self.host_table_slot(entry) != Some(SLOT_TABLES) {
                         return false;
                     }
                     let V::Inst(ai) = arm else { return false };
@@ -4841,7 +4847,7 @@ impl Module {
                     if already_in_phi {
                         continue;
                     }
-                    if dominates(t, p) || exits_loop(p, t) {
+                    if dominates(t, p) || !latches[t].is_empty() || exits_loop(p, t) {
                         continue;
                     }
                     self.blocks[p].term = Some(new_term);
@@ -9157,6 +9163,7 @@ mod tests {
         let br_c = k.m.cmp(b, pred::IULT, y, k2);
         k.m.terminate(k.b, Term::CondBr(cond, b, z));
         k.m.terminate(b, Term::CondBr(br_c, t, t));
+        k.m.call(z, k.writes, vec![y, k1]);
         k.m.terminate(z, Term::Br(t));
         let p = k.m.phi(t, i32t);
         k.m.set_phi(p, vec![(x, b), (x, b), (y, z)]);
@@ -9520,6 +9527,127 @@ mod tests {
             "now-unused ReadOnly declaration must be dropped after final DCE"
         );
         k.m.write();
+    }
+
+    #[test]
+    fn simplify_cfg_threads_empty_phi_trampoline_and_preserves_preheader() {
+        // 1. Non-loop diamond with empty trampoline `z -> t`: Phase 4 threads `k.b -> t`
+        //    and rewrites `(y, z)` -> `(y, k.b)`.
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+        let x = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let y = k.m.call(k.b, k.reads, vec![k1, k1]);
+        let cond = k.m.cmp(k.b, pred::IULT, x, y);
+        let b = k.m.new_block();
+        let z = k.m.new_block();
+        let t = k.m.new_block();
+        k.m.call(b, k.writes, vec![x, k1]);
+        k.m.terminate(k.b, Term::CondBr(cond, b, z));
+        k.m.terminate(b, Term::Br(t));
+        k.m.terminate(z, Term::Br(t));
+        let p = k.m.phi(t, i32t);
+        k.m.set_phi(p, vec![(x, b), (y, z)]);
+        k.m.call(t, k.writes, vec![p, k0]);
+        k.m.terminate(t, Term::Ret);
+
+        assert!(k.m.simplify_cfg(None));
+        let reached = k.m.reached();
+        assert!(!reached[z], "empty non-loop trampoline z must be threaded and reaped");
+        assert!(matches!(k.m.blocks[k.b].term, Some(Term::CondBr(_, a, bb)) if a == b && bb == t));
+        let Op::Phi(inc) = &k.m.insts[match p {
+            V::Inst(id) => id as usize,
+            _ => panic!("expected phi"),
+        }]
+        .op
+        else {
+            panic!("expected phi op");
+        };
+        assert_eq!(inc, &[(x, b), (y, k.b)]);
+        k.m.write();
+
+        // 2. Dedicated loop preheader `pre -> h` into PHI-bearing loop header `h` must NOT be threaded.
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (k0, k1, k4) = (k.m.i32(0), k.m.i32(1), k.m.i32(4));
+        let x = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let cond = k.m.cmp(k.b, pred::IULT, x, k4);
+        let pre = k.m.new_block();
+        let h = k.m.new_block();
+        let exit = k.m.new_block();
+        k.m.terminate(k.b, Term::CondBr(cond, pre, exit));
+        k.m.terminate(pre, Term::Br(h));
+        let iv = k.m.phi(h, i32t);
+        let next = k.m.bin(h, Bin::Add, iv, k1);
+        let cont = k.m.cmp(h, pred::IULT, next, k4);
+        k.m.call(h, k.writes, vec![iv, k0]);
+        k.m.terminate(h, Term::CondBr(cont, h, exit));
+        k.m.set_phi(iv, vec![(k0, pre), (next, h)]);
+        k.m.terminate(exit, Term::Ret);
+
+        k.m.simplify_cfg(None);
+        let reached = k.m.reached();
+        assert!(reached[pre], "dedicated loop preheader must be preserved");
+        assert!(matches!(k.m.blocks[k.b].term, Some(Term::CondBr(_, a, _)) if a == pre));
+        k.m.write();
+    }
+
+    #[test]
+    fn max_u32_bound_in_heap_slt_recognizes_slt_and_sgt_forms() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let ptr_i8 = m.ptr(i8t);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        let _main = m.function("main", main_ty, None, true);
+
+        let f_bind_ty = m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
+        m.ptr(f_bind_ty);
+        let f_bind = m.function("dx.op.createHandleFromBinding", f_bind_ty, Some(Attr::ReadNone), false);
+
+        let f_ann_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        m.ptr(f_ann_ty);
+        let f_ann = m.function("dx.op.annotateHandle", f_ann_ty, Some(Attr::ReadNone), false);
+
+        let f_load_ty = m.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+        m.ptr(f_load_ty);
+        let f_load = m.function("dx.op.rawBufferLoad.f32", f_load_ty, Some(Attr::ReadOnly), false);
+
+        let b = m.new_block();
+        let slot = m.i32(u32::from(SLOT_TABLES));
+        let space = m.i32(ROOT_CBV_SPACE);
+        let srv_cls = m.i8(0);
+        let bind_srv = m.aggregate(bind_ty, &[slot, slot, space, srv_cls]);
+        let c0 = m.i32(0);
+        let c4 = m.i32(4);
+        let c11 = m.i32(11);
+        let op_bind = m.i32(217);
+        let op_ann = m.i32(216);
+        let op_load = m.i32(139);
+        let props = m.aggregate(props_ty, &[c11, c0]);
+        let h_raw = m.call(b, f_bind, vec![op_bind, bind_srv, slot, m.bool(false)]);
+        let h_srv = m.call(b, f_ann, vec![op_ann, h_raw, props]);
+        let loaded = m.call(b, f_load, vec![op_load, h_srv, c0, m.undef(i32t), m.i8(1), c4]);
+        let raw_f = m.extract(b, loaded, 0);
+        let entry = m.cast(b, Cast::Bitcast, raw_f, i32t);
+        let shl = m.bin(b, Bin::Shl, entry, c4);
+        let slt = m.cmp(b, pred::SLT, entry, c0);
+        let sgt = m.cmp(b, pred::SGT, c0, entry);
+        let sel_slt = m.select(b, slt, shl, c0);
+        let sel_sgt = m.select(b, sgt, shl, c0);
+        m.terminate(b, Term::Ret);
+
+        assert_eq!(m.max_u32_bound(sel_slt, 4), CONSTANTS_REACH as u32);
+        assert_eq!(m.max_u32_bound(sel_sgt, 4), CONSTANTS_REACH as u32);
     }
 
     #[test]

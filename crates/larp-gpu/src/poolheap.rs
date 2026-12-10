@@ -290,13 +290,10 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 /// Computes the maximum host overlap allowed between two alias-pool members
 /// whose console byte intersection is `common` (#1816).
 ///
-/// Full containment (`common >= bytes_a.min(bytes_b)`) preserves classic
-/// temporal render-graph aliasing (the smaller resource's entire console memory
-/// lies inside the larger's, so it has no concurrently-live non-overlapping
-/// tail). Partial console overlap (`0 < common < bytes_a.min(bytes_b)`) returns
-/// `0` by default because host texture swizzling/DCC does not map linearly to
-/// console physical pages, preventing partial host aliasing from clobbering
-/// intact non-overlapping texels (override with `LARP_ALIAS_PARTIAL_OVERLAP=1`).
+/// Enabled for both full containment and proportional partial console overlap
+/// by default (matching upstream `larp`, saving ~610 MiB of alias-pool VRAM on
+/// 8 GB cards). Set `LARP_ALIAS_PARTIAL_OVERLAP=0` to restrict host aliasing to
+/// full containment (`common >= bytes_a.min(bytes_b)`).
 fn allow_overlap_bytes_with(
     common: u64,
     bytes_a: u64,

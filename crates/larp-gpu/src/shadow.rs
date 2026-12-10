@@ -3697,6 +3697,65 @@ struct Entry<S = Arc<Shadow>> {
 /// go.
 static BUFFERS: RwLock<BTreeMap<(u64, usize), Entry>> = RwLock::new(BTreeMap::new());
 
+/// Upper bound on byte length of registered buffers tracked via `MAX_SMALL_BUFFER_LEN`.
+/// Entries larger than this are tracked explicitly in `LARGE_BUFFERS` so overlap
+/// checks in `scoped_buffer_for` never need an unbounded scan across `BUFFERS`.
+const LARGE_BUFFER_THRESHOLD: u64 = 1024 * 1024;
+static MAX_SMALL_BUFFER_LEN: AtomicU64 = AtomicU64::new(0);
+static LARGE_BUFFERS: RwLock<Vec<((u64, usize), u64)>> = RwLock::new(Vec::new());
+static LARGE_BUFFER_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Must be called under `BUFFERS.write()` (lock order: `BUFFERS` -> `LARGE_BUFFERS`).
+fn track_buffer_insert(key: (u64, usize), end: u64) {
+    let len = end.saturating_sub(key.0);
+    if len <= LARGE_BUFFER_THRESHOLD {
+        MAX_SMALL_BUFFER_LEN.fetch_max(len, Ordering::Release);
+    } else {
+        let mut large = LARGE_BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = large.iter_mut().find(|(k, _)| *k == key) {
+            slot.1 = end;
+        } else {
+            large.push((key, end));
+        }
+        LARGE_BUFFER_COUNT.store(large.len(), Ordering::Release);
+    }
+}
+
+/// Must be called under `BUFFERS.write()` (lock order: `BUFFERS` -> `LARGE_BUFFERS`).
+fn track_buffer_remove(key: (u64, usize), end: u64) {
+    if end.saturating_sub(key.0) > LARGE_BUFFER_THRESHOLD {
+        let mut large = LARGE_BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = large.iter().position(|(k, _)| *k == key) {
+            large.swap_remove(pos);
+            LARGE_BUFFER_COUNT.store(large.len(), Ordering::Release);
+        }
+    }
+}
+
+/// Returns `true` if any entry in `map` or `large` other than `key` overlaps
+/// `[address, end)` (or if the small-buffer scan hits its bounded cap).
+fn has_other_overlap<S>(
+    map: &BTreeMap<(u64, usize), Entry<S>>,
+    large: &[((u64, usize), u64)],
+    max_small_len: u64,
+    key: (u64, usize),
+    address: u64,
+    end: u64,
+) -> bool {
+    let lo = address.saturating_sub(max_small_len);
+    let mut checked = 0usize;
+    for (k, e) in map.range((lo, 0)..(end, 0)) {
+        if *k != key && e.end > address {
+            return true;
+        }
+        checked += 1;
+        if checked >= 128 {
+            return true;
+        }
+    }
+    large.iter().any(|&(k, e_end)| k != key && k.0 < end && e_end > address)
+}
+
 type Buffers = BTreeMap<(u64, usize), Entry>;
 
 fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
@@ -3909,6 +3968,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             for key in over {
                 let gone = map.remove(&key);
                 if let Some(entry) = &gone {
+                    track_buffer_remove(key, entry.end);
                     crate::descriptor::stage::changed(key.0, entry.end);
                 }
                 let gone = gone.and_then(|e| e.shadow);
@@ -3930,6 +3990,10 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             &mut told,
             &mut stale,
         );
+        if told > end && told.saturating_sub(start) > LARGE_BUFFER_THRESHOLD && end.saturating_sub(start) <= LARGE_BUFFER_THRESHOLD {
+            track_buffer_remove((start, resource), told);
+        }
+        track_buffer_insert((start, resource), end);
         // The buffer answers for its range from now on (and the one it
         // replaced no more for its own). Told under the lock, as every
         // other change is: no find sees the new map with the old count.
@@ -3963,8 +4027,9 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             .map(|(k, _)| *k)
             .collect();
         keys.into_iter()
-            .filter_map(|k| map.remove(&k))
-            .filter_map(|e| {
+            .filter_map(|k| map.remove(&k).map(|e| (k, e)))
+            .filter_map(|(k, e)| {
+                track_buffer_remove(k, e.end);
                 crate::descriptor::stage::changed(start, e.end);
                 e.shadow
             })
@@ -4059,8 +4124,9 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
         let keys: Vec<(u64, usize)> =
             map.range((start, 0)..=(start, usize::MAX)).filter(|(_, e)| e.taken).map(|(k, _)| *k).collect();
         keys.into_iter()
-            .filter_map(|k| map.remove(&k))
-            .map(|e| {
+            .filter_map(|k| map.remove(&k).map(|e| (k, e)))
+            .map(|(k, e)| {
+                track_buffer_remove(k, e.end);
                 crate::descriptor::stage::changed(start, e.end);
                 e.shadow
             })
@@ -4437,7 +4503,10 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         buffers_mut,
         resource,
         start,
-        crate::descriptor::stage::changed,
+        |s, e| {
+            track_buffer_remove((s, resource), e);
+            crate::descriptor::stage::changed(s, e);
+        },
         crate::host::retire,
     );
 }
@@ -4471,7 +4540,14 @@ pub(crate) fn scoped_buffer_for(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if from > address || until < end {
         return None;
     }
-    if map.range((address, 0)..(end, 0)).any(|(k, _)| *k != key) {
+    let max_small = MAX_SMALL_BUFFER_LEN.load(Ordering::Acquire);
+    let overlaps = if LARGE_BUFFER_COUNT.load(Ordering::Acquire) > 0 {
+        let large = LARGE_BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        has_other_overlap(&map, &large, max_small, key, address, end)
+    } else {
+        has_other_overlap(&map, &[], max_small, key, address, end)
+    };
+    if overlaps {
         return None;
     }
     let entry = &map[&key];
@@ -6196,6 +6272,41 @@ mod retire_tests {
         assert!(!dropped.load(Ordering::SeqCst), "replaced shadow must not drop inline under BUFFERS.write()");
         drop(stale);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn has_other_overlap_detects_lower_enclosing_and_partial_overlaps() {
+        let key = (0x4000, 1usize);
+        let mut map = BTreeMap::from([
+            ((0x1000, 10), test_entry(0x2000, None)),
+            (key, test_entry(0x5000, None)),
+            ((0x6000, 11), test_entry(0x7000, None)),
+        ]);
+        assert!(!super::has_other_overlap(&map, &[], 0x4000, key, 0x4000, 0x5000));
+
+        // Lower enclosing outer small buffer (A.start < key.0 && A.end >= end).
+        map.insert((0x3000, 2), test_entry(0x6000, None));
+        assert!(super::has_other_overlap(&map, &[], 0x4000, key, 0x4000, 0x5000));
+        map.remove(&(0x3000, 2));
+
+        // Lower partially-overlapping buffer (C.start < key.0 && C.end > address).
+        map.insert((0x3800, 3), test_entry(0x4100, None));
+        assert!(super::has_other_overlap(&map, &[], 0x4000, key, 0x4000, 0x5000));
+        map.remove(&(0x3800, 3));
+
+        // Same-start sibling key.
+        map.insert((0x4000, 4), test_entry(0x4200, None));
+        assert!(super::has_other_overlap(&map, &[], 0x4000, key, 0x4000, 0x5000));
+        map.remove(&(0x4000, 4));
+
+        // Higher partially-overlapping buffer.
+        map.insert((0x4800, 5), test_entry(0x5200, None));
+        assert!(super::has_other_overlap(&map, &[], 0x4000, key, 0x4000, 0x5000));
+        map.remove(&(0x4800, 5));
+
+        // Enclosing large buffer (> LARGE_BUFFER_THRESHOLD) whose start is below `lo`.
+        let large = [((0x0000, 6usize), 0x0040_0000u64)];
+        assert!(super::has_other_overlap(&map, &large, 0x1000, key, 0x4000, 0x5000));
     }
 }
 
