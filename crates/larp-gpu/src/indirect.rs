@@ -838,7 +838,7 @@ mod clamp_shader_tests {
                 None,
                 s!("main"),
                 s!("cs_5_1"),
-                0,
+                D3DCOMPILE_OPTIMIZATION_LEVEL3,
                 0,
                 &mut code,
                 Some(&mut errors),

@@ -11753,7 +11753,7 @@ impl Host {
         let Some(sent) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
             crate::list::recycle(lists, &order);
-            return;
+            return 0;
         };
         let most = {
             let mut line = line();

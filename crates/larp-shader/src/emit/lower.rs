@@ -18396,7 +18396,7 @@ mod int_image_load_tests {
         dyn_body.extend_from_slice(&vop3(0x088, 106, 256 + 1, 256 + 2, 0));
         dyn_body.push(v_cndmask);
 
-        let mut dx_const = emit_image_load_cs(&const_body);
+        let dx_const = emit_image_load_cs(&const_body);
         let dx_dyn = emit_image_load_cs(&dyn_body);
         assert!(
             total_binops(&dx_const) + 5 < total_binops(&dx_dyn),
