@@ -129,7 +129,7 @@ fn build() -> &'static [u8; 32] {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    translation(container, "shader.dxil", crate::pipeline::incremental::VARIANT_NORMAL, translate)
 }
 
 /// The translation of a console shader container with every table constant
@@ -138,7 +138,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// reads them so: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_with_lists(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_with_lists(c).map_err(|e| e.to_string());
-    translation(container, "shader-lists.dxil", translate)
+    translation(container, "shader-lists.dxil", crate::pipeline::incremental::VARIANT_LISTS, translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -146,7 +146,7 @@ pub(crate) fn host_shader_with_lists(container: &[u8]) -> Result<HostShader, Str
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+    translation(container, "shader-quad-mask.dxil", crate::pipeline::incremental::VARIANT_QUAD_MASKED, translate)
 }
 
 pub(crate) fn strict_build() -> &'static [u8; 32] {
@@ -156,11 +156,13 @@ pub(crate) fn strict_build() -> &'static [u8; 32] {
 fn translation(
     container: &[u8],
     id: &'static str,
+    variant: u8,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     match CACHE.get() {
         Some(cache) => {
-            let effective_build = crate::pipeline::incremental::resolve_shader_build_key(container, build);
+            let effective_build =
+                crate::pipeline::incremental::resolve_shader_build_key(container, variant, build);
             cached(
                 cache,
                 id,

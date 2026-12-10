@@ -287,19 +287,46 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
-/// Scales two alias-pool members' console byte intersection `common` into the
-/// maximum host overlap allowed between them (#1816): on console, two members
-/// sharing physical pages often overlap on only part of their bytes, and the
-/// title reads edge texels left intact in the non-overlapping tail after an
-/// `UNDEFINED` barrier.
-fn allow_overlap_bytes(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b: u64) -> u64 {
+/// Computes the maximum host overlap allowed between two alias-pool members
+/// whose console byte intersection is `common` (#1816).
+///
+/// Full containment (`common >= bytes_a.min(bytes_b)`) preserves classic
+/// temporal render-graph aliasing (the smaller resource's entire console memory
+/// lies inside the larger's, so it has no concurrently-live non-overlapping
+/// tail). Partial console overlap (`0 < common < bytes_a.min(bytes_b)`) returns
+/// `0` by default because host texture swizzling/DCC does not map linearly to
+/// console physical pages, preventing partial host aliasing from clobbering
+/// intact non-overlapping texels (override with `LARP_ALIAS_PARTIAL_OVERLAP=1`).
+fn allow_overlap_bytes_with(
+    common: u64,
+    bytes_a: u64,
+    size_a: u64,
+    bytes_b: u64,
+    size_b: u64,
+    allow_partial: bool,
+) -> u64 {
+    let min_bytes = bytes_a.min(bytes_b);
+    if min_bytes == 0 || common == 0 {
+        return 0;
+    }
+    if !allow_partial && common < min_bytes {
+        return 0;
+    }
     let scale = |bytes: u64, size: u64| -> u64 {
-        if bytes == 0 {
-            return 0;
-        }
         (u128::from(common.min(bytes)) * u128::from(size) / u128::from(bytes)) as u64
     };
     scale(bytes_a, size_a).min(scale(bytes_b, size_b))
+}
+
+fn allow_overlap_bytes(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b: u64) -> u64 {
+    static ALLOW_PARTIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let allow_partial = *ALLOW_PARTIAL.get_or_init(|| {
+        std::env::var("LARP_ALIAS_PARTIAL_OVERLAP")
+            .ok()
+            .as_deref()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+    });
+    allow_overlap_bytes_with(common, bytes_a, size_a, bytes_b, size_b, allow_partial)
 }
 
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
@@ -542,18 +569,19 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::allow_overlap_bytes;
+    use super::allow_overlap_bytes_with;
 
     #[test]
-    fn allow_overlap_bytes_scales_partial_console_overlap_and_rejects_disjoint() {
+    fn allow_overlap_bytes_rejects_disjoint_and_partial_by_default_while_preserving_containment() {
         // Zero console overlap -> zero allowed host overlap.
-        assert_eq!(allow_overlap_bytes(0, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 0);
+        assert_eq!(allow_overlap_bytes_with(0, 4 << 20, 4 << 20, 2 << 20, 2 << 20, false), 0);
         // Zero title bytes -> fail closed (0).
-        assert_eq!(allow_overlap_bytes(64 << 10, 0, 4 << 20, 2 << 20, 2 << 20), 0);
-        // 50% console overlap of member A (1 MiB of 2 MiB, host size 4 MiB -> 2 MiB)
-        // vs 25% of member B (1 MiB of 4 MiB, host size 4 MiB -> 1 MiB) -> min = 1 MiB.
-        assert_eq!(allow_overlap_bytes(1 << 20, 2 << 20, 4 << 20, 4 << 20, 4 << 20), 1 << 20);
-        // Full console overlap of a smaller member caps at its full host size.
-        assert_eq!(allow_overlap_bytes(2 << 20, 2 << 20, 2 << 20, 4 << 20, 8 << 20), 2 << 20);
+        assert_eq!(allow_overlap_bytes_with(64 << 10, 0, 4 << 20, 2 << 20, 2 << 20, false), 0);
+        // Partial console overlap (1 MiB of 2 MiB vs 4 MiB): forbidden by default (0),
+        // scaled proportionally when `allow_partial` is opted into.
+        assert_eq!(allow_overlap_bytes_with(1 << 20, 2 << 20, 4 << 20, 4 << 20, 4 << 20, false), 0);
+        assert_eq!(allow_overlap_bytes_with(1 << 20, 2 << 20, 4 << 20, 4 << 20, 4 << 20, true), 1 << 20);
+        // Full console containment of a smaller member preserves temporal aliasing.
+        assert_eq!(allow_overlap_bytes_with(2 << 20, 2 << 20, 2 << 20, 4 << 20, 8 << 20, false), 2 << 20);
     }
 }

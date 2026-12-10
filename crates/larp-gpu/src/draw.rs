@@ -4621,12 +4621,17 @@ impl State {
         };
         if let Some(view) = non_constant_view {
             let index = self.single(heap_key, host)?;
-            let raw_len = u64::from(size).next_multiple_of(4);
+            let need = u64::from(size.min(d.end));
+            if need == 0 {
+                host.null_raw_at(index);
+                return Some(host.gpu_handle(index).ptr);
+            }
+            let raw_len = need.next_multiple_of(4);
             let shadow = crate::descriptor::host::buffer_copy(&view)
                 .map(|(found, _, _)| found.shared())
-                .or_else(|| self.memo.find(address, u64::from(size), Asker::Constants));
+                .or_else(|| self.memo.find(address, need, Asker::Constants));
             if let Some(shadow) = shadow {
-                shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
+                shadow.refresh(list, address, need, Ask::sized(Who::TableCbv, need));
                 if size.is_multiple_of(4)
                     && shadow.left(address) >= u64::from(size)
                     && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(16))
@@ -4634,14 +4639,14 @@ impl State {
                     host.raw_at(index, &shadow.buffer, offset, u64::from(size));
                     return Some(host.gpu_handle(index).ptr);
                 }
-                let copy = u64::from(size).min(shadow.left(address));
-                if copy == u64::from(size) {
+                let copy = need.min(shadow.left(address));
+                if copy == need {
                     if let Some((buf, off)) = list.card_constants_at(&shadow, address, copy) {
                         host.raw_at(index, &buf, off, raw_len);
                         return Some(host.gpu_handle(index).ptr);
                     }
                 } else if copy > 0 {
-                    let padded_end = u64::from(size.min(d.end)).max(copy).next_multiple_of(256);
+                    let padded_end = need.next_multiple_of(256);
                     if let Some((buf, off)) = list.card_constants_padded_at(&shadow, address, copy, padded_end) {
                         host.raw_at(index, &buf, off, padded_end.min(raw_len));
                         return Some(host.gpu_handle(index).ptr);

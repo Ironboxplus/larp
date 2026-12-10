@@ -439,18 +439,18 @@ fn translate(container: &[u8], quad_masked: bool, lists: bool) -> Result<Transla
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
+    let (host, variant) = if quad_masked {
+        (crate::shader_cache::host_shader_quad_masked(container)?, incremental::VARIANT_QUAD_MASKED)
     } else if lists {
-        crate::shader_cache::host_shader_with_lists(container)?
+        (crate::shader_cache::host_shader_with_lists(container)?, incremental::VARIANT_LISTS)
     } else {
-        crate::shader_cache::host_shader(container)?
+        (crate::shader_cache::host_shader(container)?, incremental::VARIANT_NORMAL)
     };
     incremental::note_shader_translated(
         incremental::container_hash64(container),
+        variant,
         &host,
         &programs,
-        quad_masked,
     );
     Ok(native_half(host, programs))
 }

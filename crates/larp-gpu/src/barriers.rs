@@ -1245,13 +1245,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         stats::add(stats::PASSED, read.kept.len() as u64);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
-            let recorded = if read.kept.is_empty() && read.textures.is_empty() {
+            let recorded = if read.kept.is_empty() && read.textures.is_empty() && read.twin_uavs.is_empty() {
                 "nothing recorded".to_owned()
             } else {
                 format!(
-                    "one Barrier call of {} global and {} texture barriers ({} twins given their depth textures, {} depth textures their twins)",
+                    "one Barrier call of {} global, {} texture, and {} twin UAV barriers ({} twins given their depth textures, {} depth textures their twins)",
                     read.kept.len(),
                     read.textures.len(),
+                    read.twin_uavs.len(),
                     read.twins.iter().filter(|t| t.0).count(),
                     read.twins.iter().filter(|t| !t.0).count(),
                 )
@@ -1277,6 +1278,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             recorded(list, stats::SITE_TITLE);
         }
         if !read.twin_uavs.is_empty() {
+            list.noted_barrier();
             let mut uavs: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(read.twin_uavs.len() * 2);
             for twin in &read.twin_uavs {
                 list.holds_twin(twin);

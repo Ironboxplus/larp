@@ -201,7 +201,7 @@ impl Pending {
         // (`super::manifest`): no translation, no root signature. Under
         // incremental mode, only pipelines with a dirty shader or root feature
         // bypass `Warm::Skip`.
-        let dirty = super::incremental::is_pipeline_dirty(&self.key, &self.shaders);
+        let dirty = super::incremental::is_pipeline_dirty(&self.key, &self.shaders, self.base.is_some());
         let expected = if warming && !dirty { super::manifest::expected(&self.key) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
@@ -1426,7 +1426,12 @@ fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static LISTED: std::sync::Once = std::sync::Once::new();
-    LISTED.call_once(listed);
+    LISTED.call_once(|| {
+        // Initialize incremental index & `recompile-targets.txt` synchronously
+        // before any worker translates a pipeline.
+        super::incremental::ensure_loaded();
+        listed();
+    });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     // The world's load (after the menu's hold, before the render phases):
@@ -1550,6 +1555,20 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
     hooked && !hold && !phases_done && hold_ended_ms != 0 && now_ms.saturating_sub(hold_ended_ms) < WORLD_LOAD_WINDOW_MS
 }
 
+/// Atomically marks an unqueued, unasked, unmade cold pipeline as `warmed`
+/// under `QUEUE` so `listed()` never races with `created()`, `ready()`, or workers.
+fn try_mark_cold_warm(p: &Arc<Pending>) -> bool {
+    let _q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+        || p.asked.load(Ordering::Relaxed) != u64::MAX
+        || p.made.get().is_some()
+        || p.world.load(Ordering::Relaxed)
+    {
+        return false;
+    }
+    !p.warmed.swap(true, Ordering::AcqRel)
+}
+
 /// Queues every pipeline the list of earlier runs names
 /// (`super::created`), on a thread of its own, and starts the progress
 /// ([`progress`]). The title creates its first pipelines in its first
@@ -1585,22 +1604,33 @@ fn listed() {
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
             let is_hot = prewarm_mode == super::incremental::PrewarmMode::All
+                || keep_graphics_pipelines()
                 || p.computes()
                 || with_variant.contains(p.key())
                 || drawn_set.as_ref().is_none_or(|d| d.contains(p.key()));
             if is_hot {
                 queue(&p);
                 queued += 1;
-            } else if super::manifest::mode() == super::manifest::Mode::On
-                && !super::incremental::is_pipeline_dirty(p.key(), &p.shaders)
-                && super::manifest::expected(p.key()).as_deref().is_some_and(super::blobs::on_disk)
-            {
-                p.warmed.store(true, Ordering::Relaxed);
-                super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
-                super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
-                cold_warm += 1;
             } else {
-                cold_deferred += 1;
+                let is_dirty = super::incremental::is_pipeline_dirty(p.key(), &p.shaders, p.base.is_some());
+                if super::manifest::mode() == super::manifest::Mode::On
+                    && !is_dirty
+                    && super::manifest::expected(p.key()).as_deref().is_some_and(super::blobs::on_disk)
+                {
+                    if try_mark_cold_warm(&p) {
+                        super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+                        super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
+                        cold_warm += 1;
+                    }
+                } else {
+                    if is_dirty {
+                        // Drop stale manifest entry so committing replacements
+                        // after HOLD cannot falsely mark an uncompiled cold
+                        // pipeline clean on the next launch.
+                        super::manifest::forget(p.key());
+                    }
+                    cold_deferred += 1;
+                }
             }
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
             // quad sample mask (the title's dithered fade-in), not only those

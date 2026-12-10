@@ -215,7 +215,8 @@ pub(crate) fn active_fingerprints() -> HashMap<(u64, u8), [u8; 16]> {
         return out;
     };
     for (&(hash, stage), file) in map {
-        let Some(selected) = pick_heap_variant(file) else {
+        let hash_hex = format!("{:016x}", hash.0);
+        let Some(selected) = select_active_file(&hash_hex, stage, file, false) else {
             continue;
         };
         let stage_code = crate::pipeline::incremental::stage_code_of_name(stage);
@@ -1079,48 +1080,54 @@ fn initialized_nvidia_shadow_info<T>(
     }
 }
 
-/// Puts the replacement for program `hash` of `stage`, if the folder has a
-/// usable one, in place of `host`'s code, with the structure views it
-/// declares added to the interface. The file's path when it did.
-pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    let base = entry(hash, stage)?;
+/// Resolves the active replacement file variant (heap size, `-Od` sidecar, and
+/// runtime per-shader policy switches). Shared by [`apply`] and
+/// [`active_fingerprints`] so incremental invalidation tracks exact live choices.
+fn select_active_file<'a>(hash: &str, stage: &str, base: &'a File, log: bool) -> Option<&'a File> {
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
-    let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
+    if stage == "compute" && hash == "191ecaed66eea3b1" {
         let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
             (h.nvidia_driver_version(), h.is_nvidia_blackwell())
         });
         match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
             NvidiaShadowPolicy::SkipByOverride => {
-                tracing::warn!(hash, "shader replacement skipped by LARP_NVIDIA_SHADOW_REPLACE override");
-                return None;
+                if log {
+                    tracing::warn!(hash, "shader replacement skipped by LARP_NVIDIA_SHADOW_REPLACE override");
+                }
+                None
             }
             NvidiaShadowPolicy::SkipMissingOd => {
-                if let Some(version) = ver {
-                    tracing::warn!(
-                        hash,
-                        driver = format_args!("{}.{:02}", version / 100, version % 100),
-                        "shader replacement skipped on NVIDIA Blackwell 616-620 driver (nvidia-od sidecar missing; set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
-                    );
-                } else {
-                    tracing::warn!(hash, "shader replacement skipped (nvidia-od sidecar missing)");
+                if log {
+                    if let Some(version) = ver {
+                        tracing::warn!(
+                            hash,
+                            driver = format_args!("{}.{:02}", version / 100, version % 100),
+                            "shader replacement skipped on NVIDIA Blackwell 616-620 driver (nvidia-od sidecar missing; set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
+                        );
+                    } else {
+                        tracing::warn!(hash, "shader replacement skipped (nvidia-od sidecar missing)");
+                    }
                 }
-                return None;
+                None
             }
             NvidiaShadowPolicy::UseOd => {
-                let driver = ver.map_or_else(|| "override".to_owned(), |v| format!("{}.{:02}", v / 100, v % 100));
-                tracing::info!(
-                    hash,
-                    driver = %driver,
-                    "shader replacement using -Od variant for 191ecaed66eea3b1 on NVIDIA Blackwell 616-620 driver to avoid compiler OOM (#249) while keeping shadow fixes (#1201/#1215)"
-                );
-                od_variant?
+                if log {
+                    let driver = ver.map_or_else(|| "override".to_owned(), |v| format!("{}.{:02}", v / 100, v % 100));
+                    tracing::info!(
+                        hash,
+                        driver = %driver,
+                        "shader replacement using -Od variant for 191ecaed66eea3b1 on NVIDIA Blackwell 616-620 driver to avoid compiler OOM (#249) while keeping shadow fixes (#1201/#1215)"
+                    );
+                }
+                od_variant
             }
             NvidiaShadowPolicy::UseO3 => {
-                if env
-                    .as_deref()
-                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("od"))
+                if log
+                    && env
+                        .as_deref()
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("od"))
                     && od_variant.is_none()
                 {
                     tracing::warn!(
@@ -1129,7 +1136,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                         "LARP_NVIDIA_SHADOW_REPLACE=od requested, but nvidia-od variant is missing; falling back to default replacement"
                     );
                 }
-                o3_variant?
+                o3_variant
             }
         }
     } else if stage == "compute" && hash == "b8f3f7979d6bbc50" {
@@ -1138,24 +1145,36 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             crate::host::initialized(crate::host::host_cell()).is_some_and(|h| h.is_discrete_nvidia());
         let wave32 = larp_shader::emit::host_uses_wave32();
         match b8f3f797_replace_policy(hash, stage, env_b8.as_deref(), discrete_nv, wave32) {
-            B8f3f797ReplacePolicy::Use => o3_variant?,
+            B8f3f797ReplacePolicy::Use => o3_variant,
             B8f3f797ReplacePolicy::SkipByOverride => {
-                tracing::info!(hash, "shader replacement skipped (LARP_B8F3F797_REPLACE=0)");
-                return None;
+                if log {
+                    tracing::info!(hash, "shader replacement skipped (LARP_B8F3F797_REPLACE=0)");
+                }
+                None
             }
             B8f3f797ReplacePolicy::SkipUnverifiedHost => {
-                tracing::info!(
-                    hash,
-                    discrete_nv,
-                    wave32,
-                    "shader replacement skipped on unverified host wave/vendor (set LARP_B8F3F797_REPLACE=1 to opt in for validation)"
-                );
-                return None;
+                if log {
+                    tracing::info!(
+                        hash,
+                        discrete_nv,
+                        wave32,
+                        "shader replacement skipped on unverified host wave/vendor (set LARP_B8F3F797_REPLACE=1 to opt in for validation)"
+                    );
+                }
+                None
             }
         }
     } else {
-        o3_variant?
-    };
+        o3_variant
+    }
+}
+
+/// Puts the replacement for program `hash` of `stage`, if the folder has a
+/// usable one, in place of `host`'s code, with the structure views it
+/// declares added to the interface. The file's path when it did.
+pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    let base = entry(hash, stage)?;
+    let file = select_active_file(hash, stage, base, true)?;
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {

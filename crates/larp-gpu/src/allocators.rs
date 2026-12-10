@@ -34,7 +34,9 @@ const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D
 
 /// Per-thread free pool keeping reset command allocators affine to the
 /// recording thread that created/used them (reduces global `FREE` mutex
-/// contention across recording threads; drains back to `FREE` on thread exit).
+/// contention across recording threads; drains back to `FREE` on `Home` drop).
+const HOME_FREE_CAP: usize = 8;
+
 struct Home {
     free: Mutex<[Vec<Arc<Pooled>>; 2]>,
 }
@@ -42,6 +44,19 @@ struct Home {
 impl Home {
     fn new() -> Arc<Self> {
         Arc::new(Self { free: Mutex::new([Vec::new(), Vec::new()]) })
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let drained = std::mem::take(self.free.get_mut().unwrap_or_else(|e| e.into_inner()));
+        if drained[0].is_empty() && drained[1].is_empty() {
+            return;
+        }
+        let mut global = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        for (kind, mut list) in drained.into_iter().enumerate() {
+            global[kind].append(&mut list);
+        }
     }
 }
 
@@ -130,10 +145,13 @@ fn free(pooled: Arc<Pooled>) {
     let kind = pooled.kind;
     let home = pooled.home.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
     if let Some(home) = home {
-        home.free.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
-    } else {
-        FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+        let mut h = home.free.lock().unwrap_or_else(|e| e.into_inner());
+        if h[kind].len() < HOME_FREE_CAP {
+            h[kind].push(pooled);
+            return;
+        }
     }
+    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -190,13 +208,9 @@ impl Taken {
 impl Drop for Taken {
     fn drop(&mut self) {
         self.let_go();
-        if let Some(home) = self.home.take() {
-            let drained = std::mem::take(&mut *home.free.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut global = FREE.lock().unwrap_or_else(|e| e.into_inner());
-            for (kind, mut list) in drained.into_iter().enumerate() {
-                global[kind].append(&mut list);
-            }
-        }
+        // Dropping `self.home` lets `Home::drop` drain every remaining pooled
+        // allocator to `FREE` once the strong count reaches zero (zero race).
+        let _ = self.home.take();
     }
 }
 

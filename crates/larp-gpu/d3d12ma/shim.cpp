@@ -401,6 +401,7 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
         UINT64 elsewhere_by_pool[4] = {0, 0, 0, 0};
         UINT64 sparse_count_by_pool[4] = {0, 0, 0, 0};
         UINT64 max_sparse_taken_by_pool[4] = {0, 0, 0, 0};
+        ID3D12Heap* densest_sparse_heap[4] = {nullptr, nullptr, nullptr, nullptr};
         {
             std::lock_guard<std::mutex> g(heaps->lock);
             for (const auto& [heap, held] : heaps->taken) {
@@ -411,8 +412,9 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
                     growth();
                     found.push_back(SparseEntry{taken, held.pool, heap});
                     sparse_count_by_pool[held.pool] += 1;
-                    if (taken > max_sparse_taken_by_pool[held.pool]) {
+                    if (densest_sparse_heap[held.pool] == nullptr || taken >= max_sparse_taken_by_pool[held.pool]) {
                         max_sparse_taken_by_pool[held.pool] = taken;
+                        densest_sparse_heap[held.pool] = heap;
                     }
                 } else {
                     elsewhere_by_pool[held.pool] += heaps->block - (std::min)(taken, heaps->block);
@@ -426,25 +428,34 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
         // in the SAME pool, or when >=2 sparse heaps exist in the SAME pool the
         // free room of the densest sparse heap (so two 30%/40% heaps coalesce).
         UINT64 pool_free[4] = {0, 0, 0, 0};
+        bool skip_densest[4] = {false, false, false, false};
+        UINT64 total_free = 0;
         for (int p = 0; p < 4; ++p) {
-            if (p == 1) continue;
+            if (p == 1 || sparse_count_by_pool[p] == 0) continue;
             UINT64 avail = elsewhere_by_pool[p];
             if (avail == 0 && sparse_count_by_pool[p] >= 2) {
                 avail = heaps->block - (std::min)(max_sparse_taken_by_pool[p], heaps->block);
+                skip_densest[p] = true;
             }
             pool_free[p] = avail;
+            total_free += avail;
         }
         // Written only once the list is whole: a failure above leaves the empty answer.
-        UINT64 total_free = 0;
-        bool counted_pool[4] = {false, false, false, false};
-        for (const SparseEntry& e : found) {
-            if (pool_free[e.pool] == 0) continue;
-            if (!counted_pool[e.pool]) {
-                counted_pool[e.pool] = true;
-                total_free += pool_free[e.pool];
+        if (total_free > 0) {
+            for (const SparseEntry& e : found) {
+                if (pool_free[e.pool] == 0) continue;
+                if (skip_densest[e.pool] && e.heap == densest_sparse_heap[e.pool]) continue;
+                if (*count < cap) {
+                    sparse[(*count)++] = reinterpret_cast<UINT64>(e.heap);
+                }
             }
-            if (*count < cap) {
-                sparse[(*count)++] = reinterpret_cast<UINT64>(e.heap);
+        } else {
+            // Preserve the sparse heap inventory with `*free = 0` when no pool has
+            // reachable destination headroom (`mips::compact` skips on `free == 0`).
+            for (const SparseEntry& e : found) {
+                if (*count < cap) {
+                    sparse[(*count)++] = reinterpret_cast<UINT64>(e.heap);
+                }
             }
         }
         *free = total_free;
@@ -463,7 +474,7 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
     const int pool = from->pool;
     ID3D12Heap* const old_heap = from->heap;
     from->Release();
-    if (pool < 0 || pool == 1) return E_FAIL;
+    if (pool < 0 || pool == 1 || pool >= 4) return E_FAIL;
 #if defined(_MSC_VER) || !defined(_WIN32)
     const D3D12_RESOURCE_DESC desc = old->GetDesc();
 #else

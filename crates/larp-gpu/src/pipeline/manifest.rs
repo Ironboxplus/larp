@@ -165,6 +165,9 @@ fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
 /// the listed pipelines are queued; until then every pipeline is made as
 /// without one). Hashes the executable, on the calling thread.
 pub(crate) fn load() {
+    // Always initialize the incremental index & `recompile-targets.txt` even
+    // when `LARP_WARM_MANIFEST=0` or `LARP_PIPELINE_BLOBS=0`.
+    super::incremental::ensure_loaded();
     if MANIFEST.get().is_some() {
         return;
     }
@@ -178,20 +181,23 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
+    let Some(parts) = parts_now(dir) else { return };
+    let identity = parts.identity();
     let incremental = super::incremental::enabled();
-    if incremental {
-        super::incremental::load(dir, *crate::shader_cache::strict_build());
-    }
-    let Some(identity) = identity_now(dir) else { return };
+    let inc_env_ok = if incremental {
+        super::incremental::load(dir, *crate::shader_cache::strict_build(), parts.env_identity())
+    } else {
+        false
+    };
     let path = dir.join(FILE);
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
             Some(entries) => (entries, "this build's"),
-            None if incremental => match decode_incremental(&bytes) {
+            None if incremental && inc_env_ok => match decode_incremental(&bytes) {
                 Some(entries) => (entries, "incremental cross-build reuse"),
                 None => (Entries::new(), "corrupt, replaced at the next save"),
             },
-            None => (Entries::new(), "another build's, replaced at the next save"),
+            None => (Entries::new(), "another build's or env's, replaced at the next save"),
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
         Err(e) => {
@@ -472,10 +478,72 @@ impl Parts {
         }
         *hash.finalize().as_bytes()
     }
+
+    /// Environment & host-runtime identity excluding `exe`, whole-folder
+    /// `replacements`, and per-shader replacement switches (which incremental
+    /// mode tracks individually via `shader_replace::active_fingerprints`).
+    fn env_identity(&self) -> [u8; IDENTITY] {
+        let mut hash = blake3::Hasher::new();
+        let mut part = |bytes: &[u8]| {
+            hash.update(&(bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        };
+        part(b"VICENV01");
+        part(VERSION);
+        part(&self.dir);
+        part(&self.translation);
+        part(&[u8::from(self.diagnostics)]);
+        let mut driver = vec![u8::from(self.driver.is_some())];
+        driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
+        driver.push(u8::from(self.blackwell));
+        part(&driver);
+        part(self.samplers);
+        for module in &self.modules {
+            part(module);
+        }
+        let filtered: Vec<&(Vec<u8>, Vec<u8>)> = self
+            .env
+            .iter()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.as_slice(),
+                    b"LARP_SHADER_REPLACE" | b"LARP_NVIDIA_SHADOW_REPLACE" | b"LARP_B8F3F797_REPLACE"
+                )
+            })
+            .collect();
+        part(&(filtered.len() as u64).to_le_bytes());
+        for (key, value) in filtered {
+            part(key);
+            part(value);
+        }
+        *hash.finalize().as_bytes()
+    }
 }
 
-/// This run's identity, `None` (no manifest) if the executable cannot be read.
-fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
+fn parts_without_exe(dir: &Path) -> Parts {
+    let host = crate::host::host();
+    Parts {
+        dir: dir.as_os_str().as_encoded_bytes().to_vec(),
+        exe: [0u8; 32],
+        translation: translation_settings(),
+        diagnostics: cfg!(feature = "diagnostics"),
+        replacements: [0u8; 32],
+        driver: host.and_then(|h| h.nvidia_driver_version()),
+        blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
+        // After the host is made: its device primes the samplers.
+        samplers: super::samplers::identity(),
+        modules: [module("d3d12.dll"), module("D3D12Core.dll")],
+        env: blob_env(std::env::vars_os()),
+    }
+}
+
+/// Fast non-exe environment identity for `dir` (does not hash the executable).
+pub(crate) fn env_identity_for_dir(dir: &Path) -> [u8; IDENTITY] {
+    parts_without_exe(dir).env_identity()
+}
+
+/// This run's parts, `None` (no manifest) if the executable cannot be read.
+fn parts_now(dir: &Path) -> Option<Parts> {
     let exe = match exe_hash() {
         Ok(exe) => exe,
         Err(e) => {
@@ -483,21 +551,10 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
             return None;
         }
     };
-    let host = crate::host::host();
-    let parts = Parts {
-        dir: dir.as_os_str().as_encoded_bytes().to_vec(),
-        exe,
-        translation: translation_settings(),
-        diagnostics: cfg!(feature = "diagnostics"),
-        replacements: crate::shader_replace::identity(),
-        driver: host.and_then(|h| h.nvidia_driver_version()),
-        blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
-        // After the host is made: its device primes the samplers.
-        samplers: super::samplers::identity(),
-        modules: [module("d3d12.dll"), module("D3D12Core.dll")],
-        env: blob_env(std::env::vars_os()),
-    };
-    Some(parts.identity())
+    let mut parts = parts_without_exe(dir);
+    parts.exe = exe;
+    parts.replacements = crate::shader_replace::identity();
+    Some(parts)
 }
 
 /// The settings a translation runs with, as the shader cache's identity
@@ -649,6 +706,28 @@ mod tests {
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
         }
+    }
+
+    #[test]
+    fn env_identity_tracks_host_and_translation_changes_but_not_exe_or_replacements() {
+        let base = parts();
+        let mut diff_exe = parts();
+        diff_exe.exe = [9; 32];
+        diff_exe.replacements = [8; 32];
+        diff_exe.env.push((b"LARP_SHADER_REPLACE".to_vec(), b"0".to_vec()));
+        assert_eq!(base.env_identity(), diff_exe.env_identity());
+
+        let mut diff_trans = parts();
+        diff_trans.translation = [7; 32];
+        assert_ne!(base.env_identity(), diff_trans.env_identity());
+
+        let mut diff_driver = parts();
+        diff_driver.driver = Some(62100);
+        assert_ne!(base.env_identity(), diff_driver.env_identity());
+
+        let mut diff_env = parts();
+        diff_env.env.push((b"VKD3D_CONFIG".to_vec(), b"dxr".to_vec()));
+        assert_ne!(base.env_identity(), diff_env.env_identity());
     }
 
     #[test]

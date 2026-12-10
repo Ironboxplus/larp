@@ -36,8 +36,15 @@ pub(crate) const BASELINE_F74D75BC_BUILD: [u8; 32] = [
 
 const INDEX_FILE: &str = "incremental-index-v1.bin";
 const INDEX_MAGIC: &[u8; 8] = b"LARPINC1";
-const INDEX_VERSION: u32 = 1;
+const INDEX_VERSION: u32 = 2;
 const TARGETS_FILE: &str = "recompile-targets.txt";
+
+pub(crate) const VARIANT_NORMAL: u8 = 0;
+pub(crate) const VARIANT_QUAD_MASKED: u8 = 1;
+pub(crate) const VARIANT_LISTS: u8 = 2;
+
+const ALL_STAGE_BITS: u64 =
+    FEAT_STAGE_VERTEX | FEAT_STAGE_PIXEL | FEAT_STAGE_COMPUTE | FEAT_STAGE_MESH;
 
 // --- Fine-grained shader feature bitmask (`u64`) ---
 #[allow(dead_code)]
@@ -282,21 +289,23 @@ pub(crate) fn container_hash64(container: &[u8]) -> u64 {
 }
 
 /// Cheaply inspects a console DXBC container to extract its hardware stage bit.
+/// Fails closed (`ALL_STAGE_BITS`) on parse failure or unknown stage so stage
+/// target rules and stage pass version bumps are never silently bypassed.
 fn container_stage_bit(container: &[u8]) -> u64 {
     let Ok(c) = Container::parse(container) else {
-        return 0;
+        return ALL_STAGE_BITS;
     };
     let Some(dxil) = c.part(FourCC::DXIL) else {
-        return 0;
+        return ALL_STAGE_BITS;
     };
     let Ok(programs) = larp_shader::native_programs(dxil.data) else {
-        return 0;
+        return ALL_STAGE_BITS;
     };
     programs
         .iter()
         .map(|p| stage_bit_of_hw(p.stage))
         .find(|&b| b != 0)
-        .unwrap_or(0)
+        .unwrap_or(ALL_STAGE_BITS)
 }
 
 /// Statically classifies which compiler feature bits a translated shader uses.
@@ -350,7 +359,7 @@ pub(crate) fn classify_shader_features(
                             f |= FEAT_USED_BFE;
                         }
                         if name == "s_sendmsg"
-                            && let Ok(Fields::Sopp { imm }) = inst.fields()
+                            && let Fields::Sopp { imm } = inst.fields(prog.wave64)
                             && (imm & 0xF) == 9
                         {
                             f |= FEAT_USED_MESH_ALLOC_REQ;
@@ -443,9 +452,15 @@ impl Targets {
         out
     }
 
-    pub(crate) fn rev_for(&self, shader_hash: u64, stage_bit: u64) -> u32 {
+    pub(crate) fn rev_for(&self, shader_hash: u64, stage_mask: u64) -> u32 {
         let h_rev = self.by_hash.get(&shader_hash).copied().unwrap_or(0);
-        let s_rev = self.by_stage.get(&stage_bit).copied().unwrap_or(0);
+        let s_rev = self
+            .by_stage
+            .iter()
+            .filter(|&(&bit, _)| stage_mask & bit != 0)
+            .map(|(_, &rev)| rev)
+            .max()
+            .unwrap_or(0);
         self.all_rev.max(h_rev).max(s_rev)
     }
 
@@ -471,19 +486,21 @@ pub(crate) struct PipelineRootEntry {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct DiskIndex {
     baseline_build: [u8; 32],
+    env_identity: [u8; 32],
     replacements: HashMap<(u64, u8), [u8; 16]>,
-    shaders: HashMap<u64, ShaderEntry>,
+    shaders: HashMap<(u64, u8), ShaderEntry>,
     pipelines: HashMap<[u8; 16], PipelineRootEntry>,
 }
 
 impl DiskIndex {
     fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
-            8 + 4 + 32 + 12 + self.replacements.len() * 25 + self.shaders.len() * 44 + self.pipelines.len() * 28,
+            8 + 4 + 64 + 12 + self.replacements.len() * 25 + self.shaders.len() * 45 + self.pipelines.len() * 28,
         );
         out.extend_from_slice(INDEX_MAGIC);
         out.extend_from_slice(&INDEX_VERSION.to_le_bytes());
         out.extend_from_slice(&self.baseline_build);
+        out.extend_from_slice(&self.env_identity);
 
         let mut reps: Vec<((u64, u8), [u8; 16])> = self.replacements.iter().map(|(&k, &v)| (k, v)).collect();
         reps.sort_unstable_by_key(|(k, _)| *k);
@@ -494,11 +511,12 @@ impl DiskIndex {
             out.extend_from_slice(&fp);
         }
 
-        let mut shs: Vec<(u64, ShaderEntry)> = self.shaders.iter().map(|(&k, &v)| (k, v)).collect();
+        let mut shs: Vec<((u64, u8), ShaderEntry)> = self.shaders.iter().map(|(&k, &v)| (k, v)).collect();
         shs.sort_unstable_by_key(|(k, _)| *k);
         out.extend_from_slice(&(shs.len() as u32).to_le_bytes());
-        for (h, e) in shs {
+        for ((h, var), e) in shs {
             out.extend_from_slice(&h.to_le_bytes());
+            out.push(var);
             out.extend_from_slice(&e.used_features.to_le_bytes());
             out.extend_from_slice(&e.pass_digest.to_le_bytes());
             out.extend_from_slice(&e.dxil_hash);
@@ -532,6 +550,7 @@ impl DiskIndex {
             return None;
         }
         let baseline_build: [u8; 32] = take(&mut at, 32)?.try_into().ok()?;
+        let env_identity: [u8; 32] = take(&mut at, 32)?.try_into().ok()?;
 
         let rep_count = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?) as usize;
         let mut replacements = HashMap::with_capacity(rep_count.min(4096));
@@ -546,11 +565,12 @@ impl DiskIndex {
         let mut shaders = HashMap::with_capacity(sh_count.min(65536));
         for _ in 0..sh_count {
             let h = u64::from_le_bytes(take(&mut at, 8)?.try_into().ok()?);
+            let var = take(&mut at, 1)?[0];
             let used_features = u64::from_le_bytes(take(&mut at, 8)?.try_into().ok()?);
             let pass_digest = u64::from_le_bytes(take(&mut at, 8)?.try_into().ok()?);
             let dxil_hash: [u8; 16] = take(&mut at, 16)?.try_into().ok()?;
             let target_rev = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?);
-            shaders.insert(h, ShaderEntry { used_features, pass_digest, dxil_hash, target_rev });
+            shaders.insert((h, var), ShaderEntry { used_features, pass_digest, dxil_hash, target_rev });
         }
 
         let pip_count = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?) as usize;
@@ -562,13 +582,21 @@ impl DiskIndex {
             pipelines.insert(k, PipelineRootEntry { used_root_features, root_digest });
         }
 
-        Some(Self { baseline_build, replacements, shaders, pipelines })
+        Some(Self { baseline_build, env_identity, replacements, shaders, pipelines })
     }
 }
 
 struct Runtime {
     path: PathBuf,
     targets: Targets,
+    /// Whether the loaded disk index (or bootstrap host profile) matches the
+    /// current non-exe environment identity (`manifest::Parts::env_identity`),
+    /// gating cross-build `warm-manifest-v1.bin` reuse.
+    env_matches_disk: bool,
+    /// True if any saved shader/pipeline entry carries a non-zero `target_rev`,
+    /// `pass_digest`, or `root_digest`, preventing the O(1) clean fast path
+    /// from skipping reversion back to `0`.
+    has_saved_nonzero: AtomicBool,
     /// Per-shader `(hash, stage_code)` whose replacement file was added,
     /// modified, or removed since the last saved run.
     dirty_replacements: HashSet<(u64, u8)>,
@@ -666,10 +694,14 @@ fn load_targets(blobs_entries_dir: &Path) -> Targets {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            blobs_entries_dir
-                .parent()
+            super::blobs::dir()
                 .and_then(Path::parent)
-                .unwrap_or(blobs_entries_dir)
+                .unwrap_or_else(|| {
+                    blobs_entries_dir
+                        .parent()
+                        .and_then(Path::parent)
+                        .unwrap_or(blobs_entries_dir)
+                })
                 .join(TARGETS_FILE)
         });
     match std::fs::read_to_string(&path) {
@@ -690,50 +722,97 @@ fn load_targets(blobs_entries_dir: &Path) -> Targets {
     }
 }
 
-/// Initializes the incremental dependency index beside `warm-manifest-v1.bin`.
-pub(crate) fn load(entries_dir: &Path, strict_baseline: [u8; 32]) {
+fn choose_baseline(matches_f74: bool, stored: Option<[u8; 32]>, strict_build: impl FnOnce() -> [u8; 32]) -> [u8; 32] {
+    if matches_f74 {
+        BASELINE_F74D75BC_BUILD
+    } else if let Some(b) = stored
+        && b != [0u8; 32]
+        && b != BASELINE_F74D75BC_BUILD
+    {
+        b
+    } else {
+        strict_build()
+    }
+}
+
+/// Ensures the incremental index and `recompile-targets.txt` are loaded
+/// synchronously before any pipeline worker queues or translates a shader,
+/// regardless of `LARP_WARM_MANIFEST` or `LARP_PIPELINE_BLOBS`.
+pub(crate) fn ensure_loaded() {
     if !enabled() || STATE.get().is_some() {
         return;
+    }
+    let Some(dir) = super::blobs::entries_dir().or_else(super::blobs::dir) else {
+        return;
+    };
+    let env_id = super::manifest::env_identity_for_dir(dir);
+    let _ = load(dir, *crate::shader_cache::strict_build(), env_id);
+}
+
+/// Initializes the incremental dependency index beside `warm-manifest-v1.bin`.
+/// Returns whether the non-exe environment identity matches the on-disk cache
+/// (gating cross-build `warm-manifest-v1.bin` reuse in `manifest::load`).
+pub(crate) fn load(entries_dir: &Path, strict_baseline: [u8; 32], current_env_identity: [u8; 32]) -> bool {
+    if !enabled() {
+        return false;
+    }
+    if let Some(rt) = STATE.get() {
+        return rt.env_matches_disk;
     }
     let path = entries_dir.join(INDEX_FILE);
     let current_replacements = crate::shader_replace::active_fingerprints();
     let targets = load_targets(entries_dir);
+    let matches_f74 = matches_f74d75bc_host_profile();
 
-    let (disk, dirty, dirty_replacements, bootstrapped) = match std::fs::read(&path).ok().and_then(|b| DiskIndex::decode(&b)) {
-        Some(mut disk) => {
-            // Upgrade baseline to verified `f74d75bc` hash if this host matches
-            // its profile and the index stored a zero placeholder.
-            if disk.baseline_build == [0u8; 32] {
-                disk.baseline_build = if matches_f74d75bc_host_profile() {
-                    BASELINE_F74D75BC_BUILD
-                } else {
-                    strict_baseline
-                };
+    let (disk, dirty, dirty_replacements, bootstrapped, env_matches_disk) =
+        match std::fs::read(&path).ok().and_then(|b| DiskIndex::decode(&b)) {
+            Some(mut disk) if disk.env_identity == current_env_identity => {
+                disk.baseline_build = choose_baseline(matches_f74, Some(disk.baseline_build), || strict_baseline);
+                let dirty_reps = diff_replacements(&disk.replacements, &current_replacements);
+                let is_dirty = !dirty_reps.is_empty();
+                (disk, is_dirty, dirty_reps, false, true)
             }
-            let dirty_reps = diff_replacements(&disk.replacements, &current_replacements);
-            let is_dirty = !dirty_reps.is_empty();
-            (disk, is_dirty, dirty_reps, false)
-        }
-        None => {
-            // Seamless first-launch bootstrap: inherit existing `f74d75bc`
-            // cache & current `shader-replace/` set with zero false invalidations.
-            let baseline_build = if matches_f74d75bc_host_profile() {
-                BASELINE_F74D75BC_BUILD
-            } else {
-                strict_baseline
-            };
-            let disk = DiskIndex {
-                baseline_build,
-                replacements: current_replacements.clone(),
-                shaders: HashMap::new(),
-                pipelines: HashMap::new(),
-            };
-            (disk, true, HashSet::new(), true)
-        }
-    };
+            Some(_) => {
+                // Non-exe environment / translation settings / driver changed:
+                // refuse cross-env manifest reuse and start a fresh index for this env.
+                let baseline_build = choose_baseline(matches_f74, None, || strict_baseline);
+                let disk = DiskIndex {
+                    baseline_build,
+                    env_identity: current_env_identity,
+                    replacements: current_replacements.clone(),
+                    shaders: HashMap::new(),
+                    pipelines: HashMap::new(),
+                };
+                tracing::info!(
+                    matches_f74,
+                    "pipeline incremental cache: environment settings changed, resetting cross-env reuse"
+                );
+                (disk, true, HashSet::new(), true, false)
+            }
+            None => {
+                // Seamless first-launch bootstrap from `f74d75bc` when the host
+                // profile matches; fail-closed against cross-env reuse otherwise.
+                let baseline_build = choose_baseline(matches_f74, None, || strict_baseline);
+                let disk = DiskIndex {
+                    baseline_build,
+                    env_identity: current_env_identity,
+                    replacements: current_replacements.clone(),
+                    shaders: HashMap::new(),
+                    pipelines: HashMap::new(),
+                };
+                (disk, true, HashSet::new(), true, matches_f74)
+            }
+        };
+
+    let has_saved_nonzero = disk
+        .shaders
+        .values()
+        .any(|e| e.target_rev != 0 || e.pass_digest != 0)
+        || disk.pipelines.values().any(|e| e.root_digest != 0);
 
     tracing::info!(
         bootstrapped,
+        env_matches_disk,
         shaders = disk.shaders.len(),
         pipelines = disk.pipelines.len(),
         replacements = current_replacements.len(),
@@ -745,41 +824,47 @@ pub(crate) fn load(entries_dir: &Path, strict_baseline: [u8; 32]) {
     let _ = STATE.set(Runtime {
         path,
         targets,
+        env_matches_disk,
+        has_saved_nonzero: AtomicBool::new(has_saved_nonzero),
         dirty_replacements,
         current_replacements,
         replacements_committed: AtomicBool::new(bootstrapped),
         index: Mutex::new((disk, dirty)),
     });
+    STATE.get().is_some_and(|rt| rt.env_matches_disk)
 }
 
-/// Resolves the shader-cache build key for `container`:
+/// Resolves the shader-cache build key for `(container, variant)`:
 /// - Uses the frozen baseline build key whenever no active pass version or
 ///   target rule invalidates this shader (100% disk HIT on `f74d75bc` cache).
 /// - Derives a scoped key `blake3(domain || baseline || pass_digest || target_rev)`
 ///   when a matching pass version or target override applies.
 pub(crate) fn resolve_shader_build_key(
     container: &[u8],
+    variant: u8,
     strict_build: impl FnOnce() -> &'static [u8; 32],
 ) -> [u8; 32] {
     if !enabled() {
         return *strict_build();
     }
+    if STATE.get().is_none() && crate::host::host().is_some() {
+        ensure_loaded();
+    }
     let matches_f74 = matches_f74d75bc_host_profile();
-    let baseline = if matches_f74 {
-        BASELINE_F74D75BC_BUILD
-    } else if let Some(rt) = STATE.get() {
-        let guard = rt.index.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.0.baseline_build != [0u8; 32] {
-            guard.0.baseline_build
-        } else {
-            *strict_build()
-        }
-    } else {
-        *strict_build()
-    };
+    let stored_baseline = STATE.get().map(|rt| {
+        rt.index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .baseline_build
+    });
+    let baseline = choose_baseline(matches_f74, stored_baseline, || *strict_build());
 
     let shader_hash = container_hash64(container);
     let stage_bit = container_stage_bit(container);
+    let default_features = stage_bit
+        | ALL_CAPABILITY_BITS
+        | if variant == VARIANT_QUAD_MASKED { FEAT_USED_QUAD_MASK } else { 0 };
     let (used_features, target_rev) = match STATE.get() {
         Some(rt) => {
             let rev = rt.targets.rev_for(shader_hash, stage_bit);
@@ -789,11 +874,15 @@ pub(crate) fn resolve_shader_build_key(
                 .unwrap_or_else(|e| e.into_inner())
                 .0
                 .shaders
-                .get(&shader_hash)
-                .map_or(stage_bit | ALL_CAPABILITY_BITS, |e| e.used_features | stage_bit);
+                .get(&(shader_hash, variant))
+                .map_or(default_features, |e| {
+                    e.used_features
+                        | stage_bit
+                        | if variant == VARIANT_QUAD_MASKED { FEAT_USED_QUAD_MASK } else { 0 }
+                });
             (features, rev)
         }
-        None => (stage_bit | ALL_CAPABILITY_BITS, 0),
+        None => (default_features, 0),
     };
 
     let pass_digest = feature_version_digest(used_features, &PASS_VERSION);
@@ -813,11 +902,12 @@ pub(crate) fn resolve_shader_build_key(
 /// (unchanged output DXIL bytes).
 pub(crate) fn note_shader_translated(
     shader_hash: u64,
+    variant: u8,
     host: &HostShader,
     programs: &[NativeProgram],
-    quad_masked: bool,
 ) {
     let Some(rt) = STATE.get() else { return };
+    let quad_masked = variant == VARIANT_QUAD_MASKED;
     let used_features = classify_shader_features(host, programs, quad_masked);
     let stage_bit = stage_bit_of_hw(host.stage);
     let pass_digest = feature_version_digest(used_features, &PASS_VERSION);
@@ -828,7 +918,7 @@ pub(crate) fn note_shader_translated(
 
     let mut guard = rt.index.lock().unwrap_or_else(|e| e.into_inner());
     let next = ShaderEntry { used_features, pass_digest, dxil_hash, target_rev };
-    if let Some(prev) = guard.0.shaders.get(&shader_hash).copied() {
+    if let Some(prev) = guard.0.shaders.get(&(shader_hash, variant)).copied() {
         if prev == next {
             return;
         }
@@ -836,7 +926,10 @@ pub(crate) fn note_shader_translated(
             EARLY_CUTOFF_HITS.fetch_add(1, Relaxed);
         }
     }
-    guard.0.shaders.insert(shader_hash, next);
+    if next.target_rev != 0 || next.pass_digest != 0 {
+        rt.has_saved_nonzero.store(true, Relaxed);
+    }
+    guard.0.shaders.insert((shader_hash, variant), next);
     guard.1 = true;
 }
 
@@ -851,6 +944,9 @@ pub(crate) fn note_pipeline_root(key_hex: &str, stage_names: &[&str], host_shade
     if guard.0.pipelines.get(&key).copied() == Some(next) {
         return;
     }
+    if next.root_digest != 0 {
+        rt.has_saved_nonzero.store(true, Relaxed);
+    }
     guard.0.pipelines.insert(key, next);
     guard.1 = true;
 }
@@ -858,16 +954,22 @@ pub(crate) fn note_pipeline_root(key_hex: &str, stage_names: &[&str], host_shade
 /// O(1) per-pipeline dirty check before `Warm::Skip`.
 ///
 /// Returns `true` ONLY when at least one shader in `shaders` had its individual
-/// replacement file changed, matched an active `recompile-targets.txt` rule
-/// whose `rev` differs from last run, had a bumped `PASS_VERSION`, or this
-/// pipeline had a bumped `ROOT_VERSION`.
-pub(crate) fn is_pipeline_dirty(key_hex: &str, shaders: &[Arc<super::Shader>]) -> bool {
+/// replacement file changed, matched an active (or reverted) `recompile-targets.txt`
+/// rule whose `rev` differs from last run, had a bumped (or reverted) `PASS_VERSION`,
+/// or this pipeline had a bumped (or reverted) `ROOT_VERSION`.
+pub(crate) fn is_pipeline_dirty(key_hex: &str, shaders: &[Arc<super::Shader>], is_quad: bool) -> bool {
     let Some(rt) = STATE.get() else { return false };
     let has_any_pass_bump = PASS_VERSION.iter().any(|&v| v != 0);
     let has_any_root_bump = ROOT_VERSION.iter().any(|&v| v != 0);
 
-    // Fast path: no dirty replacements, no target rules, no bumped pass/root versions.
-    if rt.dirty_replacements.is_empty() && rt.targets.is_empty() && !has_any_pass_bump && !has_any_root_bump {
+    // Fast path: no dirty replacements, no target rules, no bumped pass/root
+    // versions, and no previously saved non-zero overrides/digests to revert.
+    if rt.dirty_replacements.is_empty()
+        && rt.targets.is_empty()
+        && !has_any_pass_bump
+        && !has_any_root_bump
+        && !rt.has_saved_nonzero.load(Relaxed)
+    {
         return false;
     }
 
@@ -887,36 +989,63 @@ pub(crate) fn is_pipeline_dirty(key_hex: &str, shaders: &[Arc<super::Shader>]) -
             return true;
         }
 
-        // 2. Targeted override (`recompile-targets.txt`).
+        // 2 & 3. Targeted override (`recompile-targets.txt`) and fine-grained
+        // compiler pass version bump (or reversion back to 0), per variant.
         let want_rev = rt.targets.rev_for(h, sb);
-        let saved_entry = guard.0.shaders.get(&h).copied();
+        let primary_variant = if is_quad && s.stage == "pixel" {
+            VARIANT_QUAD_MASKED
+        } else {
+            VARIANT_NORMAL
+        };
+        let saved_entry = guard.0.shaders.get(&(h, primary_variant)).copied();
         let saved_rev = saved_entry.map_or(0, |e| e.target_rev);
         if want_rev != saved_rev {
             DIRTY_PIPELINES.fetch_add(1, Relaxed);
             return true;
         }
-
-        // 3. Fine-grained compiler pass version bump.
-        if has_any_pass_bump {
-            let features = saved_entry.map_or(sb | ALL_CAPABILITY_BITS, |e| e.used_features | sb);
+        let saved_digest = saved_entry.map_or(0, |e| e.pass_digest);
+        if has_any_pass_bump || saved_digest != 0 {
+            let quad_bit = if primary_variant == VARIANT_QUAD_MASKED {
+                FEAT_USED_QUAD_MASK
+            } else {
+                0
+            };
+            let features = saved_entry
+                .map_or(sb | ALL_CAPABILITY_BITS | quad_bit, |e| e.used_features | sb | quad_bit);
             let want_digest = feature_version_digest(features, &PASS_VERSION);
-            let saved_digest = saved_entry.map_or(0, |e| e.pass_digest);
             if want_digest != saved_digest {
                 DIRTY_PIPELINES.fetch_add(1, Relaxed);
                 return true;
             }
         }
+        // If this shader also has a saved `lists` variant entry (replacement or
+        // >64-dword fallback), validate its rev/pass_digest as well.
+        if primary_variant == VARIANT_NORMAL
+            && let Some(lists_entry) = guard.0.shaders.get(&(h, VARIANT_LISTS)).copied()
+        {
+            if want_rev != lists_entry.target_rev {
+                DIRTY_PIPELINES.fetch_add(1, Relaxed);
+                return true;
+            }
+            if has_any_pass_bump || lists_entry.pass_digest != 0 {
+                let want_digest = feature_version_digest(lists_entry.used_features | sb, &PASS_VERSION);
+                if want_digest != lists_entry.pass_digest {
+                    DIRTY_PIPELINES.fetch_add(1, Relaxed);
+                    return true;
+                }
+            }
+        }
     }
 
-    // 4. Fine-grained root-signature version bump.
-    if has_any_root_bump {
-        let saved_root = hex16(key_hex).and_then(|k| guard.0.pipelines.get(&k).copied());
+    // 4. Fine-grained root-signature version bump (or reversion back to 0).
+    let saved_root = hex16(key_hex).and_then(|k| guard.0.pipelines.get(&k).copied());
+    let saved_root_digest = saved_root.map_or(0, |e| e.root_digest);
+    if has_any_root_bump || saved_root_digest != 0 {
         let features = saved_root.map_or(root_stage_mask | ALL_ROOT_CAPABILITY_BITS, |e| {
             e.used_root_features | root_stage_mask
         });
         let want_digest = root_version_digest(features, &ROOT_VERSION);
-        let saved_digest = saved_root.map_or(0, |e| e.root_digest);
-        if want_digest != saved_digest {
+        if want_digest != saved_root_digest {
             DIRTY_PIPELINES.fetch_add(1, Relaxed);
             return true;
         }
@@ -1041,24 +1170,37 @@ mod tests {
         assert_eq!(t.rev_for(0x1111_2222_3333_4444, FEAT_STAGE_MESH), 2);
         assert_eq!(t.rev_for(0x1111_2222_3333_4444, FEAT_STAGE_PIXEL), 0);
         assert_eq!(t.rev_for(0x1111_2222_3333_4444, FEAT_STAGE_COMPUTE), 0);
+        // Fail-closed unknown stage mask matches any active stage rule.
+        assert_eq!(t.rev_for(0x1111_2222_3333_4444, ALL_STAGE_BITS), 2);
+        assert_eq!(container_stage_bit(b"not a dxbc container"), ALL_STAGE_BITS);
     }
 
     #[test]
     fn disk_index_round_trips_and_rejects_corrupt_data() {
         let mut idx = DiskIndex {
             baseline_build: BASELINE_F74D75BC_BUILD,
+            env_identity: [0x5A; 32],
             replacements: HashMap::new(),
             shaders: HashMap::new(),
             pipelines: HashMap::new(),
         };
         idx.replacements.insert((0x381e_f164_94cc_782d, 3), [0xAB; 16]);
         idx.shaders.insert(
-            0xadc5_c689_b055_2cc2,
+            (0xadc5_c689_b055_2cc2, VARIANT_NORMAL),
             ShaderEntry {
                 used_features: FEAT_STAGE_MESH | FEAT_USED_MESH_ALLOC_REQ,
                 pass_digest: 42,
                 dxil_hash: [0xCD; 16],
                 target_rev: 1,
+            },
+        );
+        idx.shaders.insert(
+            (0xadc5_c689_b055_2cc2, VARIANT_QUAD_MASKED),
+            ShaderEntry {
+                used_features: FEAT_STAGE_PIXEL | FEAT_USED_QUAD_MASK,
+                pass_digest: 7,
+                dxil_hash: [0xDE; 16],
+                target_rev: 0,
             },
         );
         idx.pipelines.insert(
@@ -1074,6 +1216,23 @@ mod tests {
         let mut bad_magic = bytes.clone();
         bad_magic[0] ^= 0xFF;
         assert_eq!(DiskIndex::decode(&bad_magic), None);
+    }
+
+    #[test]
+    fn choose_baseline_never_reuses_f74_key_on_mismatched_host_profile() {
+        let strict = [0x99u8; 32];
+        assert_eq!(
+            choose_baseline(true, Some(strict), || strict),
+            BASELINE_F74D75BC_BUILD
+        );
+        // Stored f74 baseline must never be returned when host env differs.
+        assert_eq!(
+            choose_baseline(false, Some(BASELINE_F74D75BC_BUILD), || strict),
+            strict
+        );
+        // Stored non-f74 baseline is preserved within the same env identity.
+        let custom = [0x42u8; 32];
+        assert_eq!(choose_baseline(false, Some(custom), || strict), custom);
     }
 
     #[test]
