@@ -4657,13 +4657,14 @@ impl State {
                 host.null_raw_at(index);
                 return Some(host.gpu_handle(index).ptr);
             }
-            if let Some((buf, off, _, to)) = list.scratch_view(u64::from(size)) {
-                let padded = (size as usize).max(1).next_multiple_of(256);
-                if (size as usize) < padded {
+            let copy_len = need as usize;
+            if let Some((buf, off, _, to)) = list.scratch_view(need) {
+                let padded = copy_len.max(1).next_multiple_of(256);
+                if copy_len < padded {
                     // SAFETY: `scratch_view` hands back `padded` bytes of list scratch memory.
-                    unsafe { std::ptr::write_bytes(to.add(size as usize), 0, padded - size as usize) };
+                    unsafe { std::ptr::write_bytes(to.add(copy_len), 0, padded - copy_len) };
                 }
-                list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
+                list.defer_fill(to, address as *const u8, copy_len, crate::host::StepFrom::FillTable);
                 host.raw_at(index, &buf, off, raw_len);
                 return Some(host.gpu_handle(index).ptr);
             }

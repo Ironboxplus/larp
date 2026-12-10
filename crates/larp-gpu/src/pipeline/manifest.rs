@@ -50,11 +50,12 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 26] = [
+const RUNTIME_ONLY: [&str; 27] = [
     "LARP_PRELOAD",
     "LARP_PREWARM_MODE",
     "LARP_INCREMENTAL_CACHE",
     "LARP_RECOMPILE_TARGETS",
+    "LARP_ALIAS_PARTIAL_OVERLAP",
     "LARP_KEEP_SRV_LAYOUT",
     "LARP_SUBRENDER_ASYNC_COMPUTE",
     "LARP_SHARED_TABLES",
@@ -505,10 +506,9 @@ impl Parts {
             .env
             .iter()
             .filter(|(k, _)| {
-                !matches!(
-                    k.as_slice(),
-                    b"LARP_SHADER_REPLACE" | b"LARP_NVIDIA_SHADOW_REPLACE" | b"LARP_B8F3F797_REPLACE"
-                )
+                !k.eq_ignore_ascii_case(b"LARP_SHADER_REPLACE")
+                    && !k.eq_ignore_ascii_case(b"LARP_NVIDIA_SHADOW_REPLACE")
+                    && !k.eq_ignore_ascii_case(b"LARP_B8F3F797_REPLACE")
             })
             .collect();
         part(&(filtered.len() as u64).to_le_bytes());

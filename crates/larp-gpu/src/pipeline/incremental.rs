@@ -695,7 +695,7 @@ fn load_targets(blobs_entries_dir: &Path) -> Targets {
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             super::blobs::dir()
-                .and_then(Path::parent)
+                .and_then(|p| p.parent())
                 .unwrap_or_else(|| {
                     blobs_entries_dir
                         .parent()
@@ -742,7 +742,11 @@ pub(crate) fn ensure_loaded() {
     if !enabled() || STATE.get().is_some() {
         return;
     }
-    let Some(dir) = super::blobs::entries_dir().or_else(super::blobs::dir) else {
+    // Ensure host device initialization has populated `WINDOWS_IDENTITY`
+    // before querying `blobs::entries_dir()` so we resolve the active
+    // `blobs-windows-v1-*` directory rather than falling back to `blobs::dir()`.
+    let _ = crate::host::host();
+    let Some(dir) = super::blobs::entries_dir().or_else(|| super::blobs::dir().map(PathBuf::as_path)) else {
         return;
     };
     let env_id = super::manifest::env_identity_for_dir(dir);
@@ -847,7 +851,7 @@ pub(crate) fn resolve_shader_build_key(
     if !enabled() {
         return *strict_build();
     }
-    if STATE.get().is_none() && crate::host::host().is_some() {
+    if STATE.get().is_none() && crate::host::host_if_initialized().is_some() {
         ensure_loaded();
     }
     let matches_f74 = matches_f74d75bc_host_profile();
@@ -994,6 +998,8 @@ pub(crate) fn is_pipeline_dirty(key_hex: &str, shaders: &[Arc<super::Shader>], i
         let want_rev = rt.targets.rev_for(h, sb);
         let primary_variant = if is_quad && s.stage == "pixel" {
             VARIANT_QUAD_MASKED
+        } else if crate::shader_replace::has(&s.hash, s.stage) {
+            VARIANT_LISTS
         } else {
             VARIANT_NORMAL
         };
