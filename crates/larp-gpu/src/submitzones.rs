@@ -44,6 +44,9 @@ pub(crate) enum Place {
     TextureSend,
     SmallSend,
     CardBefore,
+    /// `heapfeed::feeder_flush` draining any remaining direct WC blocks right
+    /// before `card_before` and `ExecuteCommandLists`.
+    HeapFeedFlush,
     /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
     /// card clock's signal.
     Execute,
@@ -212,6 +215,7 @@ fn stage_words(i: usize) -> &'static str {
         "texture_send",
         "small_send",
         "card_before",
+        "heapfeed_flush",
         "execute and signal",
         "after the send",
         "waited-for submission",
@@ -311,6 +315,7 @@ fn of(place: Place) -> Zone {
         Place::TextureSend => at!("submit: texture_send"),
         Place::SmallSend => at!("submit: small_send"),
         Place::CardBefore => at!("submit: card_before"),
+        Place::HeapFeedFlush => at!("submit: heapfeed_flush"),
         Place::Execute => at!("submit: execute and signal"),
         Place::After => at!("submit: after the send"),
         Place::Sync => at!("submit: waited-for submission"),

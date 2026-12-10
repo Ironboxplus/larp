@@ -2038,19 +2038,39 @@ static COMPACT_BACKOFF: AtomicU64 = AtomicU64::new(1);
 /// sparse heaps, moves refused.
 static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Maximum backoff multiplier when VRAM is already at/over target and fuller
+/// heaps have no room (`COMPACT_EVERY * 32 = 128` submissions ≈ 0.35 s).
+const COMPACT_OVER_MAX_BACKOFF: u64 = 32;
+
 /// Effective submissions between compaction looks given the current zero-progress
 /// backoff multiplier (`1..=COMPACT_MAX_BACKOFF`) and the last VRAM figures.
 fn compact_cadence(backoff: u64, figures: Option<crate::cardmem::Figures>) -> u64 {
     let backoff = backoff.clamp(1, COMPACT_MAX_BACKOFF);
     match figures {
         Some(f) if f.used >= f.target() => {
-            // Under real VRAM pressure: keep compaction responsive (at most 4x backoff).
-            COMPACT_EVERY.saturating_mul(backoff.min(4))
+            // Under real VRAM pressure: stay at `COMPACT_EVERY` while making
+            // progress, and back off up to 32x (128 submissions) when fuller
+            // heaps are genuinely full (`no_room`) to avoid `MIPS`/`texheap`
+            // lock thrashing and futile `CreatePlacedResource` churn.
+            COMPACT_EVERY.saturating_mul(backoff.min(COMPACT_OVER_MAX_BACKOFF))
         }
         Some(f) if f.used.saturating_add(COMPACT_HEADROOM) < f.target() => {
             COMPACT_RELAXED_EVERY.saturating_mul(backoff).min(COMPACT_MAX_EVERY)
         }
         _ => COMPACT_EVERY.saturating_mul(backoff).min(COMPACT_MAX_EVERY),
+    }
+}
+
+/// Next backoff multiplier after a compaction look that placed `placed_count`
+/// textures and hit `refused` `no_room` rejections.
+fn next_compact_backoff(prev: u64, placed_count: usize, refused: u32) -> u64 {
+    let prev = prev.clamp(1, COMPACT_MAX_BACKOFF);
+    if (placed_count == 0 && refused > 0) || refused >= COMPACT_MOST_REFUSED {
+        prev.saturating_mul(2).min(COMPACT_MAX_BACKOFF)
+    } else if placed_count > 0 {
+        1
+    } else {
+        prev
     }
 }
 
@@ -2117,15 +2137,11 @@ fn compact_look() {
         bytes += size;
         placed.push((g, new, count, size));
     }
+    let prev = COMPACT_BACKOFF.load(Relaxed);
+    COMPACT_BACKOFF.store(next_compact_backoff(prev, placed.len(), refused), Relaxed);
     if placed.is_empty() {
-        if refused > 0 {
-            let prev = COMPACT_BACKOFF.load(Relaxed).clamp(1, COMPACT_MAX_BACKOFF);
-            let next_backoff = prev.saturating_mul(2).min(COMPACT_MAX_BACKOFF);
-            COMPACT_BACKOFF.store(next_backoff, Relaxed);
-        }
         return;
     }
-    COMPACT_BACKOFF.store(1, Relaxed);
     let (moved, bytes) = with_mips(|m| {
         let (mut moved, mut bytes) = (0u64, 0u64);
         for (g, new, count, size) in placed {
@@ -3026,10 +3042,17 @@ mod compact_cadence_tests {
         assert_eq!(compact_cadence(64, near), 256);
         assert_eq!(compact_cadence(256, near), COMPACT_MAX_EVERY);
 
-        // Over target: stays responsive (backoff capped at 4x = 16 submissions).
+        // Over target: responsive at backoff=1, backs off up to 32x = 128 submissions on `no_room`.
         assert_eq!(compact_cadence(1, over), COMPACT_EVERY);
         assert_eq!(compact_cadence(4, over), 16);
-        assert_eq!(compact_cadence(256, over), 16);
+        assert_eq!(compact_cadence(32, over), 128);
+        assert_eq!(compact_cadence(256, over), 128);
+
+        // Backoff state machine: resets on clean progress, doubles on zero progress or refusal wall.
+        assert_eq!(next_compact_backoff(1, 0, 1), 2);
+        assert_eq!(next_compact_backoff(16, 1, COMPACT_MOST_REFUSED), 32);
+        assert_eq!(next_compact_backoff(32, 4, COMPACT_MOST_REFUSED - 1), 1);
+        assert_eq!(next_compact_backoff(8, 0, 0), 8);
     }
 }
 

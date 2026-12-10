@@ -12346,9 +12346,6 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
-        // Flush any dirty blocks marked on the lock-free direct heap feeder
-        // before this submission's command lists execute on the GPU.
-        crate::heapfeed::feeder_flush();
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
@@ -12382,6 +12379,14 @@ impl Host {
         // The slots the drain's events wrote, made aside meanwhile: before
         // anything reads what the lists show.
         mirrors_made();
+        // Drain any remaining dirty blocks on the lock-free direct heap feeder
+        // right before `card_before` (which may issue GPU `CopyBufferRegion`
+        // from the fed heap `Shadow` via `CARD_COPIES`) and `ExecuteCommandLists`,
+        // letting the 2 background WC feeder workers overlap with
+        // `small_and_heap_send`, `signal_copies`, `send_object_uploads`,
+        // `sparse`, `tiles_move`, and `mirrors_made`.
+        crate::submitzones::to(crate::submitzones::Place::HeapFeedFlush);
+        crate::heapfeed::feeder_flush();
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown);

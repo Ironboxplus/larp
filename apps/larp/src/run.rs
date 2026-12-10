@@ -327,7 +327,7 @@ pub fn run(
 /// the title starts), else the cache's `pipelines`. A folder asked for that
 /// is inside the source tree or cannot be made is said once, and the
 /// cache's is used.
-fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
+pub(crate) fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
     use larp_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
     let setting = larp_hle::settings::layer_value(settings, "pipeline_cache_dir");
     let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
@@ -945,7 +945,18 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
-    let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
+    apply_menu_choices_from_settings(&settings, stream, card)
+}
+
+/// Applies start-time menu options (such as `LARP_DISPLAY_MODE`) from a title
+/// `settings.ini` path so both `larp run` and offline `larp prewarm` share the
+/// exact same `env_identity` without requiring the game executable on disk.
+pub fn apply_menu_choices_from_settings(
+    settings: &Path,
+    stream: Option<u64>,
+    card: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    let value = |key: &str| larp_hle::settings::menu_value(settings, key);
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),

@@ -328,9 +328,24 @@ fn main() -> Result<()> {
                 let _ = nvprofile::startup_heap(own);
             }
             let cfg = larp_core::Config::load()?;
-            let pipelines = match std::env::var_os("LARP_PIPELINE_CACHE_DIR") {
-                Some(dir) if !dir.is_empty() => larp_core::config::cache_dir_at(&PathBuf::from(dir))?,
-                _ => cfg.cache_subdir("pipelines")?,
+            // Apply saved menu choices (e.g. LARP_DISPLAY_MODE) from the title's
+            // settings.ini under data_dir so offline prewarm computes the exact
+            // same warm-manifest env_identity as `larp run`.
+            let settings_path = std::fs::read_dir(&cfg.data_dir)
+                .ok()
+                .and_then(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .map(|e| e.path().join("settings.ini"))
+                        .find(|p| p.is_file())
+                });
+            let pipelines = if let Some(settings) = &settings_path {
+                let _ = run::apply_menu_choices_from_settings(settings, None, None);
+                run::pipelines_dir(&cfg, settings)?
+            } else {
+                match std::env::var_os("LARP_PIPELINE_CACHE_DIR") {
+                    Some(dir) if !dir.is_empty() => larp_core::config::cache_dir_at(&PathBuf::from(dir))?,
+                    _ => cfg.cache_subdir("pipelines")?,
+                }
             };
             larp_hle::modules::d3d12x::configure_graphics_pipeline_residency(false);
             larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines);

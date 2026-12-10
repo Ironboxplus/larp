@@ -6,7 +6,7 @@
 //! lists go ([`Feeder::flush`]), so the title's threads never wait on the
 //! PCIe bus or on each other.
 //!
-//! The words are split into [`PARTS`] partitions (word `w` in `w % PARTS`),
+//! The words are split into [`PARTS`] contiguous partitions (`part_range`),
 //! each written by one thread at a time under its lock. A block's bit is
 //! cleared before its bytes are read, so an announcement after that marks
 //! it again, and the partition's next writer, which comes after this one,
@@ -79,6 +79,22 @@ pub(super) fn start(hs: usize, he: usize, base: usize) {
     }
 }
 
+/// Contiguous word range owned by partition `p` out of `PARTS` partitions.
+#[inline]
+fn part_range(p: usize, total: usize) -> std::ops::Range<usize> {
+    let start = p * total / PARTS;
+    let end = (p + 1) * total / PARTS;
+    start..end
+}
+
+/// Partition index owning dirty word `w` out of `total` words (exact inverse
+/// of [`part_range`]). Contiguous partitioning keeps sequential game buffer
+/// writes inside one partition/worker instead of striding across cache lines.
+#[inline]
+fn part_of(w: usize, total: usize) -> usize {
+    ((w + 1) * PARTS - 1) / total.max(1)
+}
+
 impl Feeder {
     fn new(hs: usize, he: usize, base: usize, cards: &'static std::sync::RwLock<Vec<(usize, usize)>>) -> Feeder {
         Feeder {
@@ -96,10 +112,11 @@ impl Feeder {
 
     /// The announcement: title bytes `[from, to)`, inside the heap, changed.
     pub(super) fn mark(&self, from: usize, to: usize) {
+        let total = self.dirty.len();
         let (mut blk, last) = ((from - self.hs) >> SHIFT, (to - 1 - self.hs) >> SHIFT);
         while blk <= last {
             let w = blk / 64;
-            let worker = (w % PARTS) % WORKERS;
+            let worker = part_of(w, total) % WORKERS;
             let lo = blk % 64;
             let hi = (last - w * 64).min(63);
             let n = hi - lo + 1;
@@ -125,68 +142,107 @@ impl Feeder {
     }
 
     /// Partition `p`'s marked blocks written; its lock held by the caller.
-    /// Whether it found any.
+    /// Coalesces consecutive dirty runs across word boundaries, acquires
+    /// `self.cards` at most once, streams with non-temporal WC stores, and
+    /// issues a single `store_fence()` before releasing the partition lock.
     fn pass_locked(&self, p: usize) -> bool {
         let worker = p % WORKERS;
-        let mut any = false;
-        let mut w = p;
-        while w < self.dirty.len() {
-            if self.dirty[w].load(Ordering::Relaxed) != 0 {
-                let mut bits = self.dirty[w].swap(0, Ordering::SeqCst);
-                if bits == 0 {
-                    w += PARTS;
+        let range = part_range(p, self.dirty.len());
+        let mut own: Option<std::sync::RwLockReadGuard<'_, Vec<(usize, usize)>>> = None;
+        let mut pending_span: Option<(usize, usize)> = None;
+        let (mut wrote_total, mut cut_total, mut words_written) = (0u64, 0u64, 0u64);
+
+        let emit_span = |a: usize,
+                         b: usize,
+                         own_slice: &[(usize, usize)],
+                         wrote_total: &mut u64,
+                         cut_total: &mut u64| {
+            let mut kept = 0usize;
+            for (x, y) in outside(a, b, own_slice) {
+                let dst = (self.base + (x - self.hs)) as *mut u8;
+                // Tests: read, wait a little, then write, to widen the window
+                // in which an older read could land after a newer one.
+                #[cfg(test)]
+                {
+                    let mut read = vec![0u8; y - x];
+                    take(x, read.as_mut_ptr(), y - x);
+                    if ((a >> SHIFT) ^ x) & 3 == 0 {
+                        for _ in 0..2000 {
+                            std::hint::spin_loop();
+                        }
+                        std::thread::yield_now();
+                    }
+                    // SAFETY: `[x, y)` lies in the heap the test's card buffer holds.
+                    unsafe { std::ptr::copy_nonoverlapping(read.as_ptr(), dst, y - x) };
+                }
+                #[cfg(not(test))]
+                take_wc(x, dst, y - x);
+                kept += y - x;
+            }
+            *wrote_total += kept as u64;
+            *cut_total += (b - a - kept) as u64;
+        };
+
+        for w in range {
+            if self.dirty[w].load(Ordering::Relaxed) == 0 {
+                if let Some((pa, pb)) = pending_span.take() {
+                    if let Some(ref guard) = own {
+                        emit_span(pa, pb, guard, &mut wrote_total, &mut cut_total);
+                    }
+                }
+                continue;
+            }
+            let mut bits = self.dirty[w].swap(0, Ordering::SeqCst);
+            if bits == 0 {
+                if let Some((pa, pb)) = pending_span.take() {
+                    if let Some(ref guard) = own {
+                        emit_span(pa, pb, guard, &mut wrote_total, &mut cut_total);
+                    }
+                }
+                continue;
+            }
+            self.pending[worker].fetch_sub(1, Ordering::SeqCst);
+            words_written += 1;
+            let guard = own.get_or_insert_with(|| self.cards.read().unwrap_or_else(|e| e.into_inner()));
+            while bits != 0 {
+                let lo = bits.trailing_zeros() as usize;
+                let run = (bits >> lo).trailing_ones() as usize;
+                bits &= if run == 64 { 0 } else { !(((1u64 << run) - 1) << lo) };
+                let a = (self.hs + ((w * 64 + lo) << SHIFT)).min(self.he);
+                let b = (self.hs + ((w * 64 + lo + run) << SHIFT)).min(self.he);
+                if a >= b {
                     continue;
                 }
-                self.pending[worker].fetch_sub(1, Ordering::SeqCst);
-                any = true;
-                // Held over the cut and the writes, as an announcement held
-                // it before ([`super::CARDS_OWN`]).
-                let own = self.cards.read().unwrap_or_else(|e| e.into_inner());
-                let (mut wrote, mut cut) = (0u64, 0u64);
-                while bits != 0 {
-                    let lo = bits.trailing_zeros() as usize;
-                    let run = (bits >> lo).trailing_ones() as usize;
-                    bits &= if run == 64 { 0 } else { !(((1u64 << run) - 1) << lo) };
-                    let a = (self.hs + ((w * 64 + lo) << SHIFT)).min(self.he);
-                    let b = (self.hs + ((w * 64 + lo + run) << SHIFT)).min(self.he);
-                    let mut kept = 0;
-                    for (x, y) in outside(a, b, &own) {
-                        let dst = (self.base + (x - self.hs)) as *mut u8;
-                        // Tests: read, wait a little, then write, to widen the window
-                        // in which an older read could land after a newer one.
-                        #[cfg(test)]
-                        {
-                            let mut read = vec![0u8; y - x];
-                            take(x, read.as_mut_ptr(), y - x);
-                            if (w ^ x) & 3 == 0 {
-                                for _ in 0..2000 {
-                                    std::hint::spin_loop();
-                                }
-                                std::thread::yield_now();
-                            }
-                            // SAFETY: `[x, y)` lies in the heap the test's card buffer holds.
-                            unsafe { std::ptr::copy_nonoverlapping(read.as_ptr(), dst, y - x) };
-                        }
-                        #[cfg(not(test))]
-                        take(x, dst, y - x);
-                        kept += y - x;
+                match pending_span {
+                    Some((pa, pb)) if pb == a => pending_span = Some((pa, b)),
+                    Some((pa, pb)) => {
+                        emit_span(pa, pb, guard, &mut wrote_total, &mut cut_total);
+                        pending_span = Some((a, b));
                     }
-                    wrote += kept as u64;
-                    cut += (b - a - kept) as u64;
-                }
-                store_fence();
-                drop(own);
-                DIRECT_BYTES.fetch_add(wrote, Ordering::Relaxed);
-                count(WRITTEN, 1);
-                count(WRITTEN + 1, wrote);
-                if cut > 0 {
-                    count(REFUSED, 1);
-                    count(REFUSED + 1, cut);
+                    None => pending_span = Some((a, b)),
                 }
             }
-            w += PARTS;
         }
-        any
+        if let Some((pa, pb)) = pending_span.take() {
+            if let Some(ref guard) = own {
+                emit_span(pa, pb, guard, &mut wrote_total, &mut cut_total);
+            }
+        }
+        if words_written == 0 {
+            return false;
+        }
+        if wrote_total > 0 {
+            store_fence();
+        }
+        drop(own);
+        DIRECT_BYTES.fetch_add(wrote_total, Ordering::Relaxed);
+        count(WRITTEN, words_written);
+        count(WRITTEN + 1, wrote_total);
+        if cut_total > 0 {
+            count(REFUSED, 1);
+            count(REFUSED + 1, cut_total);
+        }
+        true
     }
 
     fn sweep_worker(&self, worker: usize) -> bool {
@@ -440,5 +496,20 @@ mod tests {
             }
             stop.store(true, Ordering::Relaxed);
         });
+    }
+
+    #[test]
+    fn contiguous_partition_bijection_covers_all_sizes() {
+        for total in (1..=64usize).chain([127, 128, 1000, 11_136]) {
+            let mut seen = vec![0usize; total];
+            for p in 0..PARTS {
+                let r = part_range(p, total);
+                for w in r.clone() {
+                    assert_eq!(part_of(w, total), p, "total={total} w={w} p={p} range={r:?}");
+                    seen[w] += 1;
+                }
+            }
+            assert!(seen.iter().all(|&c| c == 1), "total={total}: non-bijective coverage");
+        }
     }
 }

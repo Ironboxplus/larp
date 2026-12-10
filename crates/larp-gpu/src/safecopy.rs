@@ -70,6 +70,82 @@ std::arch::global_asm!(
     "pop rdi",
     "ret",
     ".seh_endproc",
+    // Streaming Write-Combining copy (`dst` = GPU_UPLOAD BAR1 WC memory, `src` = title RAM):
+    // uses 64-byte unrolled SSE2 `movntdq` bursts (1 full PCIe WC cache line per iteration)
+    // to bypass slow microcoded `rep movsb` WC paths on Zen 3+ / modern x86_64 and avoid L3
+    // cache pollution. Caller issues a single `_mm_sfence()` (`store_fence`) after batching.
+    ".p2align 4",
+    ".globl larp_stream_to_wc",
+    ".def larp_stream_to_wc; .scl 2; .type 32; .endef",
+    ".seh_proc larp_stream_to_wc",
+    "larp_stream_to_wc:",
+    "push rdi",
+    ".seh_pushreg rdi",
+    "push rsi",
+    ".seh_pushreg rsi",
+    ".seh_endprologue",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov rcx, r8",
+    "cmp rcx, 64",
+    "jb 6f",
+    "mov rax, rdi",
+    "neg rax",
+    "and rax, 15",
+    "jz 2f",
+    "sub rcx, rax",
+    "mov r9, rcx",
+    "mov rcx, rax",
+    ".globl larp_stream_wc_start",
+    "larp_stream_wc_start:",
+    "rep movsb",
+    "mov rcx, r9",
+    "2:",
+    "cmp rcx, 64",
+    "jb 4f",
+    "3:",
+    "movdqu xmm0, xmmword ptr [rsi]",
+    "movdqu xmm1, xmmword ptr [rsi + 16]",
+    "movdqu xmm2, xmmword ptr [rsi + 32]",
+    "movdqu xmm3, xmmword ptr [rsi + 48]",
+    "movntdq xmmword ptr [rdi], xmm0",
+    "movntdq xmmword ptr [rdi + 16], xmm1",
+    "movntdq xmmword ptr [rdi + 32], xmm2",
+    "movntdq xmmword ptr [rdi + 48], xmm3",
+    "add rsi, 64",
+    "add rdi, 64",
+    "sub rcx, 64",
+    "cmp rcx, 64",
+    "jae 3b",
+    "4:",
+    "cmp rcx, 16",
+    "jb 6f",
+    "5:",
+    "movdqu xmm0, xmmword ptr [rsi]",
+    "movntdq xmmword ptr [rdi], xmm0",
+    "add rsi, 16",
+    "add rdi, 16",
+    "sub rcx, 16",
+    "cmp rcx, 16",
+    "jae 5b",
+    "6:",
+    "test rcx, rcx",
+    "jz 7f",
+    "rep movsb",
+    ".globl larp_stream_wc_end",
+    "larp_stream_wc_end:",
+    "7:",
+    "xor eax, eax",
+    "pop rsi",
+    "pop rdi",
+    "ret",
+    ".globl larp_stream_wc_fault",
+    "larp_stream_wc_fault:",
+    "mov eax, 1",
+    "pop rsi",
+    "pop rdi",
+    "ret",
+    ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -80,6 +156,12 @@ unsafe extern "C" {
     /// The copy instruction, and where a fault in it goes on.
     static larp_read_in_place_at: u8;
     static larp_read_in_place_fault: u8;
+    /// Streaming non-temporal copy into Write-Combining memory (`GPU_UPLOAD`);
+    /// 0 if done, 1 if a page faulted. Caller must issue `store_fence()` after.
+    fn larp_stream_to_wc(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    static larp_stream_wc_start: u8;
+    static larp_stream_wc_end: u8;
+    static larp_stream_wc_fault: u8;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -98,13 +180,20 @@ fn install() {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let context = &mut *(*info).ContextRecord;
-            if context.Rip as usize != std::ptr::addr_of!(larp_read_in_place_at) as usize {
-                return EXCEPTION_CONTINUE_SEARCH;
+            let rip = context.Rip as usize;
+            if rip == std::ptr::addr_of!(larp_read_in_place_at) as usize {
+                // Not expected (the source is known readable, the destination
+                // is ours): the kernel reads the range, as it would have.
+                context.Rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
             }
-            // Not expected (the source is known readable, the destination
-            // is ours): the kernel reads the range, as it would have.
-            context.Rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
-            EXCEPTION_CONTINUE_EXECUTION
+            let wc_start = std::ptr::addr_of!(larp_stream_wc_start) as usize;
+            let wc_end = std::ptr::addr_of!(larp_stream_wc_end) as usize;
+            if rip >= wc_start && rip < wc_end {
+                context.Rip = std::ptr::addr_of!(larp_stream_wc_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            EXCEPTION_CONTINUE_SEARCH
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -285,6 +374,24 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     }
 }
 
+/// Fault-safe streaming non-temporal copy (`movntdq`) into Write-Combining
+/// mapped card memory (`GPU_UPLOAD` BAR1). Caller must follow a batch of
+/// streaming writes with `store_fence()` (`_mm_sfence()`).
+pub(crate) fn stream_to_wc(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        install();
+        // SAFETY: `dst` is the caller's mapped writable WC memory of `len`
+        // bytes; any fault reading `src` jumps cleanly to `larp_stream_wc_fault`.
+        unsafe { larp_stream_to_wc(dst, src, len) == 0 }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (src, dst, len);
+        false
+    }
+}
+
 /// Copies `len` bytes of title memory at `src` to `dst` in place; false if
 /// it did not (the source is not known readable, the runtime is changing
 /// the range's mapping, or reads in place are off): the caller then reads
@@ -364,5 +471,56 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_to_wc_matches_exact_bytes_across_alignments_and_sizes() {
+        let mut src = vec![0u8; 70_000];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 3) ^ 0x5A) & 0xFF) as u8;
+        }
+        let mut dst = vec![0xCCu8; 70_000];
+        for dst_off in [0usize, 1, 3, 7, 15, 16, 17, 31, 32, 63] {
+            for src_off in [0usize, 5, 16, 33] {
+                for len in [0usize, 1, 15, 16, 17, 63, 64, 65, 79, 80, 127, 128, 255, 256, 4096, 65_536] {
+                    dst.fill(0xCC);
+                    let ok = unsafe {
+                        stream_to_wc(
+                            src.as_ptr().add(src_off),
+                            dst.as_mut_ptr().add(dst_off),
+                            len,
+                        )
+                    };
+                    crate::heapfeed::store_fence();
+                    assert!(ok, "dst_off={dst_off} src_off={src_off} len={len}");
+                    assert_eq!(&dst[dst_off..dst_off + len], &src[src_off..src_off + len]);
+                    if dst_off > 0 {
+                        assert_eq!(dst[dst_off - 1], 0xCC);
+                    }
+                    assert_eq!(dst[dst_off + len], 0xCC);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stream_to_wc_recovers_cleanly_from_unreadable_source_page() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: reserving a single PAGE_NOACCESS guard page to test VEH fault recovery.
+        let guarded = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS) };
+        assert!(!guarded.is_null());
+        let mut dst = vec![0u8; 4096];
+        for len in [16usize, 64, 256, 4096] {
+            assert!(!stream_to_wc(guarded.cast::<u8>(), dst.as_mut_ptr(), len), "len={len}");
+        }
+        // SAFETY: freeing the page we reserved above.
+        unsafe { VirtualFree(guarded, 0, MEM_RELEASE) };
     }
 }

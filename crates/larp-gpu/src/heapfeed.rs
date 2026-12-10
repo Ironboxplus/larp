@@ -722,6 +722,22 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     }
 }
 
+/// Streaming Write-Combining variant of [`take`] for direct `GPU_UPLOAD` BAR1
+/// card memory (`Feeder`). Caller issues a single `store_fence()` at sweep end.
+#[cfg(not(test))]
+fn take_wc(src: usize, dst: *mut u8, len: usize) {
+    if crate::safecopy::stream_to_wc(src as *const u8, dst, len) {
+        return;
+    }
+    count(FAULTED, 1);
+    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
+    // by this thread under the feed's lock.
+    let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    if !crate::host::read_title(src as *const u8, into) {
+        into.fill(0);
+    }
+}
+
 /// Whether a consecutive queued copy `(arena, offset, at, len)` from the same
 /// staging arena buffer can be coalesced into the previous entry `(prev_arena,
 /// prev_offset, prev_at, prev_len, prev_pieces)` without introducing any gap.
