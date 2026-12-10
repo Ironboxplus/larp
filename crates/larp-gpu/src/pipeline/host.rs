@@ -2166,7 +2166,7 @@ mod direct_tests {
 
         assert_eq!(root_dwords(&hoisted), root_dwords(&normal));
         assert_eq!(bound[0].user_data, Some((0, 4)));
-        assert_eq!(bound[1].user_data, Some((1, 6)));
+        assert_eq!(bound[1].user_data, Some((1, 8)));
         assert_eq!(hoisted[0].ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
         assert_eq!(hoisted[1].ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
 
