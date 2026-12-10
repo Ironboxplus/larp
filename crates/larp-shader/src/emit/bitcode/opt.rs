@@ -987,16 +987,13 @@ impl Module {
                 }
             }
         }
-        if passes & COALESCE != 0 {
-            let coalesced = self.coalesce_raw_loads() | self.coalesce_raw_stores();
-            if coalesced {
-                dead_clean = false;
-                effects = Some(self.effects());
-                if merges {
-                    let eff = effects.as_deref().expect("effects computed");
-                    let mut tree = None;
-                    self.merge(passes, eff, &mut tree);
-                }
+        if passes & COALESCE != 0 && self.coalesce_raw_loads() {
+            dead_clean = false;
+            effects = Some(self.effects());
+            if merges {
+                let eff = effects.as_deref().expect("effects computed");
+                let mut tree = None;
+                self.merge(passes, eff, &mut tree);
             }
         }
         if passes & FINITE_MUL != 0 && self.simplify_legacy_mul() {
@@ -6021,298 +6018,6 @@ impl Module {
         any_changed
     }
 
-    /// [`COALESCE`]: merges 2..=4 contiguous intra-block scalar
-    /// `rawBufferStore.{i32,f32}` calls (`mask = 1`, `align = 4`) on the same
-    /// `(func, handle, base, shift)` into a single wide `mask = 3/7/15` store
-    /// placed at the run's last store position whenever no other non-pure
-    /// instruction (load, other store, atomic, barrier, wave op, discard)
-    /// intervenes between the run's first and last store.
-    fn coalesce_raw_stores(&mut self) -> bool {
-        #[derive(Clone, Copy)]
-        struct RawStoreInfo {
-            inst: u32,
-            pos: usize,
-            func: u32,
-            handle: V,
-            raw_addr: V,
-            val: V,
-            shift: Option<V>,
-            base: Option<V>,
-            offset: u32,
-            clamped: bool,
-        }
-
-        let effects = self.effects();
-
-        let parse_store = |m: &Self, inst_idx: u32, pos: usize| -> Option<RawStoreInfo> {
-            let Op::Call(f, ref args) = m.insts[inst_idx as usize].op else {
-                return None;
-            };
-            if args.len() != 10
-                || !matches!(
-                    m.funcs[f as usize].name.as_str(),
-                    "dx.op.rawBufferStore.f32" | "dx.op.rawBufferStore.i32"
-                )
-                || m.int_k(args[0]) != Some((32, 140))
-                || m.int_k(args[8]) != Some((8, 1))
-                || m.int_k(args[9]) != Some((32, 4))
-            {
-                return None;
-            }
-            let V::Const(uc) = args[3] else { return None };
-            if !matches!(m.consts[uc as usize].1, Const::Undef) {
-                return None;
-            }
-            let handle = args[1];
-            let raw_addr = args[2];
-            let val = args[4];
-            let mut cur = raw_addr;
-
-            let mut clamped = false;
-            if let V::Inst(u) = cur
-                && let Op::Call(uf, ref uargs) = m.insts[u as usize].op
-                && uargs.len() == 3
-                && m.funcs[uf as usize].name == "dx.op.binary.i32"
-                && m.int_k(uargs[0]) == Some((32, 40))
-            {
-                if m.int_k(uargs[2]) == Some((32, 0x7fff_ffc0)) {
-                    cur = uargs[1];
-                    clamped = true;
-                } else if m.int_k(uargs[1]) == Some((32, 0x7fff_ffc0)) {
-                    cur = uargs[2];
-                    clamped = true;
-                }
-            }
-
-            let mut shift: Option<V> = None;
-            if let V::Inst(sel_i) = cur
-                && let Op::Select(cond, t_v, f_v) = m.insts[sel_i as usize].op
-                && let V::Inst(add_i) = f_v
-                && let Op::Bin(Bin::Add, a1, a2) = m.insts[add_i as usize].op
-                && let V::Inst(cmp_i) = cond
-                && let Op::Cmp(p, c1, c2) = m.insts[cmp_i as usize].op
-            {
-                let cand = if a1 == t_v {
-                    Some(a2)
-                } else if a2 == t_v {
-                    Some(a1)
-                } else {
-                    None
-                };
-                if let Some(sh) = cand
-                    && ((p == pred::IULT && c1 == f_v && c2 == sh)
-                        || (p == pred::IUGT && c1 == sh && c2 == f_v))
-                {
-                    cur = t_v;
-                    shift = Some(sh);
-                }
-            }
-
-            let mut base_v = cur;
-            let mut offset: u32 = 0;
-            for _ in 0..4 {
-                if let Some((32, k)) = m.int_k(base_v) {
-                    let Some(total) = offset.checked_add(k as u32) else {
-                        return None;
-                    };
-                    return Some(RawStoreInfo {
-                        inst: inst_idx,
-                        pos,
-                        func: f,
-                        handle,
-                        raw_addr,
-                        val,
-                        shift,
-                        base: None,
-                        offset: total,
-                        clamped,
-                    });
-                }
-                if let V::Inst(bi) = base_v
-                    && let Op::Bin(Bin::Add, x, y) = m.insts[bi as usize].op
-                {
-                    if let Some((32, k)) = m.int_k(y)
-                        && let Some(total) = offset.checked_add(k as u32)
-                    {
-                        offset = total;
-                        base_v = x;
-                        continue;
-                    } else if let Some((32, k)) = m.int_k(x)
-                        && let Some(total) = offset.checked_add(k as u32)
-                    {
-                        offset = total;
-                        base_v = y;
-                        continue;
-                    }
-                }
-                break;
-            }
-            Some(RawStoreInfo {
-                inst: inst_idx,
-                pos,
-                func: f,
-                handle,
-                raw_addr,
-                val,
-                shift,
-                base: Some(base_v),
-                offset,
-                clamped,
-            })
-        };
-
-        let mut any_changed = false;
-        let mask_vals = [self.i8(1), self.i8(3), self.i8(7), self.i8(15)];
-
-        for b in 0..self.blocks.len() {
-            if self.blocks[b].body.len() < 2 {
-                continue;
-            }
-            let body = self.blocks[b].body.clone();
-            let mut non_pure_prefix = Vec::with_capacity(body.len() + 1);
-            non_pure_prefix.push(0usize);
-            for &inst_id in &body {
-                let np = usize::from(self.class(&effects, inst_id) != Effect::Pure);
-                non_pure_prefix.push(non_pure_prefix.last().copied().unwrap_or(0) + np);
-            }
-
-            let mut deleted: HashSet<u32> = HashSet::new();
-            let mut block_changed = false;
-
-            let mut seg_start = 0usize;
-            while seg_start < body.len() {
-                let mut seg_end = seg_start;
-                let mut parsed: Vec<RawStoreInfo> = Vec::new();
-                while seg_end < body.len() {
-                    let inst_id = body[seg_end];
-                    if self.class(&effects, inst_id) == Effect::Pure {
-                        seg_end += 1;
-                        continue;
-                    }
-                    if let Some(info) = parse_store(self, inst_id, seg_end) {
-                        parsed.push(info);
-                        seg_end += 1;
-                        continue;
-                    }
-                    break;
-                }
-
-                if parsed.len() >= 2 {
-                    let mut groups: FxHashMap<(u32, V, Option<V>, Option<V>), Vec<RawStoreInfo>> =
-                        FxHashMap::default();
-                    for info in parsed {
-                        groups
-                            .entry((info.func, info.handle, info.base, info.shift))
-                            .or_default()
-                            .push(info);
-                    }
-
-                    for ((_, _, base, shift), mut stores) in groups {
-                        if stores.len() < 2 {
-                            continue;
-                        }
-                        let mut off_counts: FxHashMap<u32, usize> = FxHashMap::default();
-                        for s in &stores {
-                            *off_counts.entry(s.offset).or_insert(0) += 1;
-                        }
-                        stores.retain(|s| off_counts[&s.offset] == 1);
-                        if stores.len() < 2 {
-                            continue;
-                        }
-                        stores.sort_by_key(|s| (s.offset, s.pos));
-
-                        let base_max: u64 =
-                            base.map_or(0, |bv| u64::from(self.max_u32_bound(bv, 4)));
-                        let shift_max: u64 =
-                            shift.map_or(0, |sv| u64::from(self.max_u32_bound(sv, 4)));
-
-                        let mut idx = 0usize;
-                        while idx < stores.len() {
-                            let start_off = stores[idx].offset;
-                            let mut end = idx + 1;
-                            let mut any_clamped = stores[idx].clamped;
-                            while end < stores.len() && (end - idx) < 4 {
-                                let step = 4 * (end - idx) as u32;
-                                let Some(expected) = start_off.checked_add(step) else {
-                                    break;
-                                };
-                                if stores[end].offset != expected {
-                                    break;
-                                }
-                                let clamped_here = any_clamped || stores[end].clamped;
-                                let limit: u64 = if clamped_here {
-                                    0x7fff_ffc0
-                                } else {
-                                    u64::from(u32::MAX)
-                                };
-                                if base_max + u64::from(expected) + shift_max > limit {
-                                    break;
-                                }
-                                any_clamped = clamped_here;
-                                end += 1;
-                            }
-
-                            // Shrink run if another non-pure instruction (e.g. another store to a
-                            // potentially aliasing handle/base) intervenes between min_pos..=max_pos.
-                            while end - idx >= 2 {
-                                let run = &stores[idx..end];
-                                let min_pos = run.iter().map(|s| s.pos).min().unwrap();
-                                let max_pos = run.iter().map(|s| s.pos).max().unwrap();
-                                let np_in_span =
-                                    non_pure_prefix[max_pos + 1] - non_pure_prefix[min_pos];
-                                if np_in_span == run.len() {
-                                    break;
-                                }
-                                end -= 1;
-                            }
-
-                            let run_len = end - idx;
-                            if run_len < 2 {
-                                idx += 1;
-                                continue;
-                            }
-
-                            let run = &stores[idx..end];
-                            let lead = run[0];
-                            let max_pos = run.iter().map(|s| s.pos).max().unwrap();
-                            let target_inst = body[max_pos];
-                            let val_ty = self.type_of(lead.val);
-                            let undef_val = self.undef(val_ty);
-
-                            if let Op::Call(_, ref mut args) = self.insts[target_inst as usize].op {
-                                args[1] = lead.handle;
-                                args[2] = lead.raw_addr;
-                                args[4] = run[0].val;
-                                args[5] = run[1].val;
-                                args[6] = if run_len >= 3 { run[2].val } else { undef_val };
-                                args[7] = if run_len >= 4 { run[3].val } else { undef_val };
-                                args[8] = mask_vals[run_len - 1];
-                            }
-
-                            for s in run {
-                                if s.inst != target_inst {
-                                    deleted.insert(s.inst);
-                                }
-                            }
-
-                            block_changed = true;
-                            any_changed = true;
-                            idx = end;
-                        }
-                    }
-                }
-
-                seg_start = seg_end + 1;
-            }
-
-            if block_changed {
-                self.blocks[b].body.retain(|id| !deleted.contains(id));
-            }
-        }
-
-        any_changed
-    }
-
     fn float_bits_k(&self, v: V) -> Option<u32> {
         let V::Const(i) = v else { return None };
         let (_, Const::Float(bits)) = &self.consts[i as usize] else {
@@ -7916,9 +7621,14 @@ mod tests {
         TEST_W32_BARRIER_OPT.set(Some(true));
         let wave32_on = effective_module_passes(MODULE);
         assert_eq!(
-            wave32_on & (MASKED_SELECT | BARRIERS),
-            MASKED_SELECT | BARRIERS,
-            "Wave32 host with w32_barrier_opt must keep both MASKED_SELECT and BARRIERS enabled"
+            wave32_on & BARRIERS,
+            0,
+            "Wave32 host must keep intra-block BARRIERS disabled to prevent CTA bar.sync desync"
+        );
+        assert_ne!(
+            wave32_on & MASKED_SELECT,
+            0,
+            "Wave32 host must keep MASKED_SELECT enabled"
         );
         TEST_W32_BARRIER_OPT.set(Some(false));
         let wave32_off = effective_module_passes(MODULE);
@@ -11775,61 +11485,6 @@ mod tests {
             .filter(|&&id| matches!(m.insts[id as usize].op, Op::Cast(..)))
             .count();
         assert_eq!((binops, casts), (0, 0), "write_half -> half_f16_src must collapse to direct half SSA");
-    }
-
-    #[test]
-    fn coalesce_merges_contiguous_raw_stores_and_respects_intervening_store() {
-        let mut m = Module::default();
-        let i32t = m.int(32);
-        let i8t = m.int(8);
-        let void = m.void();
-        let main_ty = m.func_ty(void, vec![]);
-        m.ptr(main_ty);
-        m.function("main", main_ty, None, true);
-        let ptr_i8 = m.ptr(i8t);
-        let h_ty = m.named_struct("dx.types.Handle", vec![ptr_i8]);
-        let st_ty = m.func_ty(void, vec![i32t, h_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
-        m.ptr(st_ty);
-        let st_i32 = m.function("dx.op.rawBufferStore.i32", st_ty, Some(Attr::NoUnwind), false);
-        let h_fn_ty = m.func_ty(h_ty, vec![i32t]);
-        m.ptr(h_fn_ty);
-        let h_fn = m.function("dx.op.createHandleFromHeap", h_fn_ty, Some(Attr::ReadNone), false);
-
-        let b = m.new_block();
-        let (op140, m1, k4, undef_i) = (m.i32(140), m.i8(1), m.i32(4), m.undef(i32t));
-        let k0 = m.i32(0);
-        let k1 = m.i32(1);
-        let h0 = m.call(b, h_fn, vec![k0]);
-        let h1 = m.call(b, h_fn, vec![k1]);
-
-        // 4 contiguous scalar stores to h0 at offsets 0, 4, 8, 12 -> must merge into 1 mask=15 store.
-        for (idx, off) in [0u32, 4, 8, 12].into_iter().enumerate() {
-            let o = m.i32(off);
-            let v = m.i32(10 + idx as u32);
-            m.call(b, st_i32, vec![op140, h0, o, undef_i, v, undef_i, undef_i, undef_i, m1, k4]);
-        }
-        // Intervening store to h1 between h0+32 and h0+36 -> must NOT coalesce across h1.
-        let (o32, o36, v_a, v_b, v_x) = (m.i32(32), m.i32(36), m.i32(100), m.i32(101), m.i32(999));
-        m.call(b, st_i32, vec![op140, h0, o32, undef_i, v_a, undef_i, undef_i, undef_i, m1, k4]);
-        m.call(b, st_i32, vec![op140, h1, o32, undef_i, v_x, undef_i, undef_i, undef_i, m1, k4]);
-        m.call(b, st_i32, vec![op140, h0, o36, undef_i, v_b, undef_i, undef_i, undef_i, m1, k4]);
-        m.terminate(b, Term::Ret);
-
-        m.optimise(DEAD | FOLD | COALESCE);
-        let masks: Vec<u8> = m.blocks[b]
-            .body
-            .iter()
-            .filter_map(|&id| {
-                if let Op::Call(f, ref args) = m.insts[id as usize].op
-                    && m.funcs[f as usize].name == "dx.op.rawBufferStore.i32"
-                {
-                    Some(m.int_k(args[8]).unwrap().1 as u8)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        assert_eq!(masks, vec![15, 1, 1, 1], "4 contiguous stores merge; intervening alias store blocks merge");
     }
 
     #[test]

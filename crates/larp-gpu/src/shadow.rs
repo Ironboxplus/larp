@@ -2338,6 +2338,7 @@ impl Shadow {
         if let Some(object) = &self.uploaded {
             object.leave(crate::bufobj::Leave::ShaderWrites);
             list.hold_copy(self);
+            list.bump_refresh_epoch();
             return;
         }
         // Memory the GPU owns: what shaders write stays in the copy; of a
@@ -2347,6 +2348,7 @@ impl Shadow {
                 crate::pieces::gpu_written(address, len);
             }
             list.hold_copy(self);
+            list.bump_refresh_epoch();
             if self.readback.is_some() {
                 list.note_readback(self, address as usize, len as usize);
             }

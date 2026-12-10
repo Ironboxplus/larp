@@ -13612,7 +13612,8 @@ impl HostList {
         address: u64,
         len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
-        let (buffer, _, at) = self.card_constants_in(shadow, address, len, len)?;
+        let padded = len.max(1).next_multiple_of(256);
+        let (buffer, _, at) = self.card_constants_in(shadow, address, len, padded)?;
         Some((buffer, at))
     }
 
@@ -13846,6 +13847,12 @@ impl HostList {
         REFRESH_TLS.with(|c| c.borrow_mut().note(after_key, key));
     }
 
+    /// Bumps the list's refresh epoch so per-list `DirectMemo`, `Seen`, and
+    /// `REFRESH_TLS` caches re-resolve after an in-list GPU write.
+    pub(crate) fn bump_refresh_epoch(&self) {
+        self.refresh_epoch.fetch_add(1, Ordering::Release);
+    }
+
     /// Shaders of the list write `[address, address + len)` of a buffer's
     /// host copy: copied back into title memory once the list has run.
     pub(crate) fn defer_gpu_write(
@@ -13854,9 +13861,14 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        self.deferred()
+        let mut deferred = self.deferred();
+        deferred
             .copies
             .push(Step::GpuWrite(shadow.clone(), address, len));
+        // Invalidate per-list `DirectMemo`, `Seen`, and `REFRESH_TLS` entries while
+        // holding `deferred` (matching `defer_copy` / `defer`) so subsequent binds in
+        // the same list observe GPU writes (compute UAV stores and `copy_owned`).
+        self.refresh_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go

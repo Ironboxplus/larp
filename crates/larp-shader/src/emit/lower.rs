@@ -1458,36 +1458,84 @@ fn need(block: usize) {
     });
 }
 
-/// Scalars tainted by per-lane or per-host-wave values (`waterfall.reads` and `own_bits`),
-/// propagated through scalar phis and scalar instructions to a fixpoint.
-fn tainted_scalars(p: &Program, per_lane: &[Value]) -> HashSet<Value> {
+/// Scalar values (SGPRs/SCC) that may differ between lanes or host half-waves,
+/// together with `uniform_all[b]` (blocks every lane of the console wave runs
+/// in lockstep, excluding regions of both lane branches and tainted
+/// `Atom::Uniform` scalar branches).
+fn tainted_scalars_and_blocks(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    per_lane: &[Value],
+) -> (HashSet<Value>, Vec<bool>) {
     let scalar = |r: Reg| matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1);
     let mut tainted: HashSet<Value> = per_lane.iter().copied().collect();
-    let mut changed = !tainted.is_empty();
+    let mut uniform_all: Vec<bool> = all.to_vec();
+    let all_regions = branch_regions(st, true);
+    if all_regions.is_none() {
+        uniform_all.fill(false);
+    }
+    let mut changed = true;
     while changed {
         changed = false;
-        for block in &p.blocks {
+        for (b, block) in p.blocks.iter().enumerate() {
+            let blk_uni = uniform_all.get(b).copied().unwrap_or(false);
+            let pred_all_uni = block
+                .preds
+                .iter()
+                .all(|&q| uniform_all.get(q).copied().unwrap_or(false));
             for phi in &block.phis {
-                if scalar(phi.reg) && phi.args.iter().any(|a| tainted.contains(a)) {
+                if scalar(phi.reg)
+                    && (!blk_uni
+                        || !pred_all_uni
+                        || phi.args.iter().any(|a| tainted.contains(a)))
+                {
                     changed |= tainted.insert(phi.value);
                 }
             }
             for inst in &block.insts {
-                if inst.reads.iter().any(|r| scalar(r.0) && tainted.contains(&r.1)) {
+                if !blk_uni
+                    || inst.reads.iter().any(|r| scalar(r.0) && tainted.contains(&r.1))
+                {
                     for w in inst.writes.iter().filter(|w| scalar(w.0)) {
                         changed |= tainted.insert(w.1);
                     }
                 }
             }
         }
+        if let Some(regions) = &all_regions {
+            for (branch_blk, region) in regions {
+                if let Some(LaneExit::Branch { taken, not_taken, when }) =
+                    st.exits.get(*branch_blk).copied()
+                    && st
+                        .bools
+                        .support(when)
+                        .iter()
+                        .any(|a| matches!(a, Atom::Uniform(v) if tainted.contains(v)))
+                {
+                    if (taken == *branch_blk || not_taken == *branch_blk)
+                        && uniform_all.get(*branch_blk).copied().unwrap_or(false)
+                    {
+                        uniform_all[*branch_blk] = false;
+                        changed = true;
+                    }
+                    for (b, &in_reg) in region.iter().enumerate() {
+                        if in_reg && uniform_all.get(b).copied().unwrap_or(false) {
+                            uniform_all[b] = false;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
     }
-    tainted
+    (tainted, uniform_all)
 }
 
 /// VGPR values every lane holds alike: written by a plain VALU from scalars (excluding lane masks
-/// and scalars derived from `per_lane` waterfall/`own_bits` reads), constants and such values, in
-/// blocks every lane reaches (`all[b]`). The compiler keeps wave-uniform data in VGPRs and fetches
-/// it with `v_readfirstlane`.
+/// and scalars derived from `per_lane` waterfall/`own_bits` reads or divergent control flow),
+/// constants and such values, in blocks every lane reaches (`uniform_all[b]`). The compiler keeps
+/// wave-uniform data in VGPRs and fetches it with `v_readfirstlane`.
 pub(super) fn lane_uniform(
     p: &Program,
     st: &Structured,
@@ -1496,32 +1544,55 @@ pub(super) fn lane_uniform(
     strict: bool,
 ) -> HashSet<Value> {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let tainted = if strict { tainted_scalars(p, per_lane) } else { HashSet::new() };
+    let (tainted, uniform_all) = if strict {
+        tainted_scalars_and_blocks(p, st, all, per_lane)
+    } else {
+        (HashSet::new(), all.to_vec())
+    };
+    let inside: Vec<HashSet<usize>> = (0..p.blocks.len())
+        .map(|b| {
+            super::wave::sections(p, b)
+                .iter()
+                .flat_map(|(&start, sec)| start + 1..sec.end)
+                .collect()
+        })
+        .collect();
     let mut same: HashSet<Value> = HashSet::new();
     for b in crate::ir::reverse_postorder(&p.blocks) {
-        if strict && !all.get(b).copied().unwrap_or(false) {
+        if strict && !uniform_all.get(b).copied().unwrap_or(false) {
             continue;
         }
         let block = &p.blocks[b];
-        let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
+        let whole = block
+            .preds
+            .iter()
+            .all(|&q| uniform_all.get(q).copied().unwrap_or(false));
         for phi in &block.phis {
             if matches!(phi.reg, Reg::V(_)) && whole && phi.args.iter().all(|a| same.contains(a)) {
                 same.insert(phi.value);
             }
         }
         for (i, inst) in block.insts.iter().enumerate() {
+            if inside[b].contains(&i) {
+                continue;
+            }
             let name = inst.name();
             match &inst.fields {
                 Fields::Valu(v)
                     if v.dpp.is_none()
                         && v.sdwa.is_none()
+                        && !name.starts_with("v_cndmask")
+                        && !name.ends_with("_co_ci_u32")
                         && !name.starts_with("v_mbcnt")
                         && !name.starts_with("v_cmpx")
                         && !name.starts_with("v_interp_")
                         && !name.starts_with("v_movrel")
                         && !name.starts_with("v_swap")
                         && !name.starts_with("v_div_fmas")
-                        && !name.contains("lane") => {}
+                        && !name.contains("lane")
+                        && !v.src.iter().any(|o| {
+                            matches!(*o, Operand::Scalar { code, .. } if code == EXEC || code == EXEC + 1)
+                        }) => {}
                 _ => continue,
             }
             if st.guards[b][i].is_some() {
@@ -1531,10 +1602,11 @@ pub(super) fn lane_uniform(
             // implicit `VCC`/`M0`/`SCC` reads) WITHOUT the EXEC-preservation
             // old-value read that `ir::build` appends for written VGPRs.
             // Instructions that implicitly read their destination VGPR
-            // (MAC/FMAC accumulators and 16-bit half-preserving ops) must
+            // (MAC/FMAC/dot accumulators and 16-bit half-preserving ops) must
             // still inspect every `inst.reads` entry including the old dst.
             let reads_old_dst = name.contains("fmac")
                 || name.contains("_mac_")
+                || name.starts_with("v_dot")
                 || name.contains("mixlo_f16")
                 || name.contains("mixhi_f16")
                 || name == "v_cvt_f16_f32"
@@ -1614,7 +1686,7 @@ fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -
     let n = p.blocks.len();
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let scalar = |r: Reg| matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1);
-    let tainted = tainted_scalars(p, per_lane);
+    let (tainted, uniform_all) = tainted_scalars_and_blocks(p, st, all, per_lane);
     let mut def: HashMap<Value, usize> = HashMap::new();
     for (b, block) in p.blocks.iter().enumerate() {
         def.extend(block.phis.iter().map(|phi| (phi.value, b)));
@@ -1678,7 +1750,7 @@ fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -
             for phi in &block.phis {
                 if !matches!(phi.reg, Reg::V(_))
                     || sites.contains_key(&phi.value)
-                    || !block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false))
+                    || !block.preds.iter().all(|&q| uniform_all.get(q).copied().unwrap_or(false))
                     || !phi.args.iter().all(|a| sites.contains_key(a))
                 {
                     continue;
@@ -2306,12 +2378,12 @@ fn constant_word_values(p: &Program, st: &Structured) -> HashMap<Value, (u32, Op
     };
     for b in crate::ir::reverse_postorder(&p.blocks) {
         let block = &p.blocks[b];
+        let block_reach_true = st.reach.get(b).copied() == Some(Bool::TRUE);
         for (i, inst) in block.insts.iter().enumerate() {
-            let def_req = st.guards[b][i].map(|g| (b, g));
             let name = inst.name();
             let entry = match &inst.fields {
                 Fields::Sop { src, .. } if name == "s_mov_b32" => {
-                    src.first().and_then(|op| imm(op, inst, def_req, &vals))
+                    src.first().and_then(|op| imm(op, inst, None, &vals))
                 }
                 Fields::Valu(v)
                     if name == "v_mov_b32"
@@ -2322,7 +2394,14 @@ fn constant_word_values(p: &Program, st: &Structured) -> HashMap<Value, (u32, Op
                         && !v.clamp
                         && v.omod == 0 =>
                 {
-                    v.src.first().and_then(|op| imm(op, inst, def_req, &vals))
+                    let def_req = match st.guards[b][i] {
+                        Some(g) => Some(Some((b, g))),
+                        None if block_reach_true => Some(None),
+                        // Unguarded `v_mov_b32` in a narrowed-`reach` block only writes
+                        // active lanes; if EXEC widens later, inactive lanes hold stale data.
+                        None => None,
+                    };
+                    def_req.and_then(|req| v.src.first().and_then(|op| imm(op, inst, req, &vals)))
                 }
                 _ => None,
             };
@@ -5963,11 +6042,6 @@ impl<'a> Lower<'a> {
     fn binary_f16(&mut self, op: u32, a: V, b: V) -> V {
         let f16t = self.s.m.half();
         self.s.op(self.cur, "binary.f16", Attr::ReadNone, f16t, op, &[a, b])
-    }
-
-    fn tertiary_f16(&mut self, op: u32, a: V, b: V, c: V) -> V {
-        let f16t = self.s.m.half();
-        self.s.op(self.cur, "tertiary.f16", Attr::ReadNone, f16t, op, &[a, b, c])
     }
 
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
@@ -12319,13 +12393,7 @@ impl<'a> Lower<'a> {
                     }),
                     _ => true,
                 };
-                if alike
-                    && (self.alike.is_some()
-                        || (super::w32_barrier_opt()
-                            && guard.is_none()
-                            && self.all_lanes(self.cur_ir)
-                            && matches!(v.src.first(), Some(Operand::Vector { .. }))))
-                {
+                if alike && self.alike.is_some() {
                     // Every lane of the console wave holds the same there (`alike`):
                     // the first lane's value is this lane's own (no wave op or exchange needed).
                     return int(self, a);
@@ -12860,31 +12928,6 @@ impl<'a> Lower<'a> {
             let r = self.unary_f16(op, a);
             return half_result(self, r);
         }
-        if native_f16
-            && host_float_bits() & 2 != 0
-            && matches!(name, "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16")
-        {
-            let (a, b) = (self.half_f16_src(inst, 0)?, self.half_f16_src(inst, 1)?);
-            let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
-                let Some(Operand::Vector { reg, .. }) = v.dst else {
-                    return Err("an accumulator");
-                };
-                let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
-                let x = if v.opsel >> 3 & 1 != 0 {
-                    let k16 = self.s.m.i32(16);
-                    self.s.m.bin(c, Bin::LShr, x, k16)
-                } else {
-                    x
-                };
-                let m = self.s.m.i32(0xFFFF);
-                let x = self.s.m.bin(c, Bin::And, x, m);
-                self.i32_to_half(x)
-            } else {
-                self.half_f16_src(inst, 2)?
-            };
-            let r = self.tertiary_f16(46, a, b, acc);
-            return half_result(self, r);
-        }
         if native_f16 && host_float_bits() & 4 != 0 && name == "v_med3_f16" {
             // Inspect raw constant operands for the 2-constant clamp fast-path
             // (`FMin(FMax(v, lo), hi)` with `lo <= hi` is NaN-exact: NaN -> `lo`).
@@ -12951,26 +12994,6 @@ impl<'a> Lower<'a> {
             let r = self.s.m.select(c, nan, least, median);
             return half_result(self, r);
         }
-        if native_f16
-            && host_float_bits() & 2 != 0
-            && matches!(
-                name,
-                "v_rcp_f16" | "v_sqrt_f16" | "v_rsq_f16" | "v_log_f16" | "v_exp_f16"
-            )
-        {
-            let a = self.half_f16_src(inst, 0)?;
-            let r = match name {
-                "v_rcp_f16" => {
-                    let one = self.s.m.f16(0x3C00);
-                    self.s.m.bin(c, Bin::SDiv, one, a)
-                }
-                "v_sqrt_f16" => self.unary_f16(24, a),
-                "v_rsq_f16" => self.unary_f16(25, a),
-                "v_log_f16" => self.unary_f16(23, a),
-                _ => self.unary_f16(21, a),
-            };
-            return half_result(self, r);
-        }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
@@ -12983,9 +13006,9 @@ impl<'a> Lower<'a> {
             };
             return float_result(self, r);
         }
-        // Fallback when `native_f16` or `host_float_bits & 2` is off: keep
-        // `v_fma_f16`, `v_fmac_f16`, `v_mad_f16`, and `v_mac_f16` on the
-        // two-rounding f32 path for bit-exact parity with `LARP_HOST_FLOAT=0`.
+        // Keep `v_fma_f16`, `v_fmac_f16`, `v_mad_f16`, and `v_mac_f16` on the
+        // exact f32 path (DXIL `tertiary.f16` FMad is not guaranteed fused and
+        // overflows FP16 intermediates on NVIDIA hardware, cf. upstream #3656).
         if float3.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
@@ -13265,14 +13288,13 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a packed integer operation");
         }
         let c = self.cur;
-        // Lower packed f16 ops natively in SM 6.2 `half`: bit-exact add/mul always;
-        // fma/max/min when the corresponding `host_float_bits` fast-path is active
-        // (eliminating up to 6x f16->f32 + 2x f32->f16 per VOP3P instruction).
+        // Lower packed f16 add/mul (and max/min under host_float_bits & 1)
+        // natively in SM 6.2 `half`; keep `v_pk_fma_f16` on the exact f32 path
+        // because DXIL `tertiary.f16` FMad may evaluate unfused on NVIDIA GPUs.
         let native_f16 = float
             && host_uses_native_f16()
             && self.mode16 != Some(3)
             && (matches!(op, "add_f16" | "mul_f16")
-                || (host_float_bits() & 2 != 0 && op == "fma_f16")
                 || (host_float_bits() & 1 != 0 && matches!(op, "max_f16" | "min_f16")));
         if native_f16 {
             let mut halves = Vec::new();
@@ -13291,7 +13313,6 @@ impl<'a> Lower<'a> {
                 let mut r = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
-                    "fma_f16" => self.tertiary_f16(46, xs[0], xs[1], xs[2]),
                     "max_f16" => self.binary_f16(35, xs[0], xs[1]),
                     "min_f16" => self.binary_f16(36, xs[0], xs[1]),
                     _ => unreachable!(),
@@ -18043,7 +18064,7 @@ mod int_image_load_tests {
     }
 
     #[test]
-    fn native_f16_lowers_fma_pk_fma_med3_and_transcendentals_under_host_float() {
+    fn native_f16_keeps_fma_and_transcendentals_on_f32_while_lowering_pk_max_and_med3() {
         struct HostFloatGuard(Option<u32>, Option<bool>);
         impl Drop for HostFloatGuard {
             fn drop(&mut self) {
@@ -18056,29 +18077,44 @@ mod int_image_load_tests {
             super::TEST_HOST_NVIDIA.replace(Some(true)),
         );
 
+        // Even with host_float_bits == 0b111, f16 FMA/FMAC/PK_FMA and transcendentals
+        // must stay on the exact f32 path (never tertiary.f16 or unary.f16 sqrt/rsq/log/exp).
         let scalar_fma = vop3_omod(0x34b, 0, 256 + 1, 256 + 2, 256 + 3, 0);
         let dxil_fma = with_native_f16(true, || emit_image_load_cs(&scalar_fma));
         let dxil_fmac = with_native_f16(true, || emit_image_load_cs(&[vop2(0x36, 0, 2, 256 + 1)]));
         let pk_fma = vop3p(0x00e, 0, 256 + 1, 256 + 2, 256 + 3);
         let dxil_pk_fma = with_native_f16(true, || emit_image_load_cs(&pk_fma));
+        let dxil_sqrt = with_native_f16(true, || emit_image_load_cs(&[vop1(0x055, 0, 256 + 1)]));
+        let dxil_rcp = with_native_f16(true, || emit_image_load_cs(&[vop1(0x054, 0, 256 + 1)]));
+
+        for (label, dxil, want, forbid) in [
+            ("v_fma_f16", &dxil_fma, "dx.op.tertiary.f32", "dx.op.tertiary.f16"),
+            ("v_fmac_f16", &dxil_fmac, "dx.op.tertiary.f32", "dx.op.tertiary.f16"),
+            ("v_pk_fma_f16", &dxil_pk_fma, "dx.op.tertiary.f32", "dx.op.tertiary.f16"),
+            ("v_sqrt_f16", &dxil_sqrt, "dx.op.unary.f32", "dx.op.unary.f16"),
+        ] {
+            let names = dxil_names(dxil);
+            assert!(names.iter().any(|n| n == want), "{label}: expected {want} in {names:?}");
+            assert!(!names.iter().any(|n| n == forbid), "{label}: must not emit {forbid}: {names:?}");
+        }
+        let (_, fpexts_rcp, fptruncs_rcp, _, _) = inspect_f16_ops(&dxil_rcp);
+        assert!(
+            fpexts_rcp > 0 && fptruncs_rcp > 0,
+            "v_rcp_f16 must stay on exact f32 path (got fpexts={fpexts_rcp}, fptruncs={fptruncs_rcp})"
+        );
+
+        // Verified native half ops (`v_pk_max_f16`, `v_med3_f16` dyn & 2-const clamp) stay native.
         let pk_max = vop3p(0x012, 0, 256 + 1, 256 + 2, 0);
         let dxil_pk_max = with_native_f16(true, || emit_image_load_cs(&pk_max));
-        // Dynamic v_med3_f16 (keeps NaN-to-min guard in native half) and 2-const clamp (242=1.0h, 128=0.0h).
         let med3_dyn = vop3_omod(0x357, 0, 256 + 1, 256 + 2, 256 + 3, 0);
         let dxil_med3_dyn = with_native_f16(true, || emit_image_load_cs(&med3_dyn));
         let med3_clamp = vop3_omod(0x357, 0, 256 + 1, 242, 128, 0);
         let dxil_med3_clamp = with_native_f16(true, || emit_image_load_cs(&med3_clamp));
-        let dxil_sqrt = with_native_f16(true, || emit_image_load_cs(&[vop1(0x055, 0, 256 + 1)]));
-        let dxil_rcp = with_native_f16(true, || emit_image_load_cs(&[vop1(0x054, 0, 256 + 1)]));
 
         for (label, dxil, want) in [
-            ("v_fma_f16", &dxil_fma, "dx.op.tertiary.f16"),
-            ("v_fmac_f16", &dxil_fmac, "dx.op.tertiary.f16"),
-            ("v_pk_fma_f16", &dxil_pk_fma, "dx.op.tertiary.f16"),
             ("v_pk_max_f16", &dxil_pk_max, "dx.op.binary.f16"),
             ("v_med3_f16(dyn)", &dxil_med3_dyn, "dx.op.binary.f16"),
             ("v_med3_f16(clamp)", &dxil_med3_clamp, "dx.op.binary.f16"),
-            ("v_sqrt_f16", &dxil_sqrt, "dx.op.unary.f16"),
         ] {
             let names = dxil_names(dxil);
             let (_, fpexts, fptruncs, _, _) = inspect_f16_ops(dxil);
@@ -18089,8 +18125,19 @@ mod int_image_load_tests {
             dxil_calls(&dxil_med3_clamp) < dxil_calls(&dxil_med3_dyn),
             "2-const v_med3_f16 clamp should emit fewer binary.f16 calls than dynamic med3"
         );
-        let (_, fpexts_rcp, fptruncs_rcp, _, _) = inspect_f16_ops(&dxil_rcp);
-        assert_eq!((fpexts_rcp, fptruncs_rcp), (0, 0), "v_rcp_f16 must stay in native half");
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            for (label, dxil) in [
+                ("v_pk_max_f16", &dxil_pk_max),
+                ("v_med3_f16(dyn)", &dxil_med3_dyn),
+                ("v_med3_f16(clamp)", &dxil_med3_clamp),
+            ] {
+                let mut copy = dxil.clone();
+                v.validate(&mut copy)
+                    .unwrap_or_else(|e| panic!("{label} failed DXIL validation: {e}"));
+            }
+        }
     }
 
     #[test]
@@ -18112,6 +18159,15 @@ mod int_image_load_tests {
             dxil_binops(&plain, 9),
             "v_bfe_i32 should not add ashr/sext sequence"
         );
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            for (label, dxil) in [("v_bfe_u32", &dxil_u), ("v_bfe_i32", &dxil_i)] {
+                let mut copy = dxil.clone();
+                v.validate(&mut copy)
+                    .unwrap_or_else(|e| panic!("{label} failed DXIL validation: {e}"));
+            }
+        }
     }
 
     #[test]
@@ -18464,6 +18520,40 @@ mod w32_barrier_opt_tests {
         assert!(
             !uni_acc.contains(&v0_acc),
             "v_fmac_f32 accumulating into lane-varying v0 must NEVER be marked uniform"
+        );
+
+        // 9. Regression: lane_uniform must reject `v_cndmask_b32` with constant/scalar lane
+        //    bitmasks (e.g. 0x55555555) and VALU ops explicitly reading EXEC.
+        let cnd_exec_words = [
+            0xBE84_03FFu32,
+            0x5555_5555,    // s_mov_b32 s4, 0x55555555
+            0xBE85_03FF,
+            0x5555_5555,    // s_mov_b32 s5, 0x55555555
+            0xD501_0005,    // v_cndmask_b32 v5, 0, 1, s[4:5] (VOP3 op 0x101)
+            (4u32 << 18) | (129u32 << 9) | 128u32,
+            0x7E0C_027E,    // v_mov_b32 v6, exec_lo (explicit EXEC source operand)
+            0xBF81_0000,
+        ];
+        let code_ce: Vec<u8> = cnd_exec_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p_ce = ir::build(&code_ce, true, 8).expect("ir::build");
+        let st_ce = structure::structure(&p_ce).expect("structure");
+        assert_eq!(p_ce.blocks[0].insts[2].name(), "v_cndmask_b32");
+        assert_eq!(p_ce.blocks[0].insts[3].name(), "v_mov_b32");
+        let v5_cnd = p_ce.blocks[0].insts[2].writes[0].1;
+        let v6_exec = p_ce.blocks[0].insts[3].writes[0].1;
+        let all_ce = vec![true; p_ce.blocks.len()];
+        let uni_ce = lane_uniform(&p_ce, &st_ce, &all_ce, &[], true);
+        assert!(!uni_ce.contains(&v5_cnd), "v_cndmask_b32 with constant bitmask must NEVER be uniform");
+        assert!(!uni_ce.contains(&v6_exec), "VALU explicitly reading EXEC must NEVER be uniform");
+
+        // 10. Regression: constant_word_values must reject unguarded `v_mov_b32` in a
+        //     narrowed-`reach` block (where `guards[b][i].is_none()` but `reach[b] != Bool::TRUE`).
+        let mut st_narrow = st.clone();
+        st_narrow.reach[0] = Bool::FALSE;
+        let left_narrow = lds_left_out(&p, &st_narrow, &all, None, true);
+        assert!(
+            left_narrow.reads.is_empty(),
+            "unguarded v_mov_b32 in narrowed-reach block must NOT coalesce ds_write WAW barriers"
         );
     }
 }

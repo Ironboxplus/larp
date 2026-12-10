@@ -7,13 +7,15 @@ use super::container::{self, Binding, Psv, SigElement};
 
 /// Filters module optimization passes by host capabilities.
 /// `MASKED_SELECT` stays gated to Wave32 hosts until AMD RDNA Wave64 runtime
-/// A/B validation is completed; `BARRIERS` stays gated to Wave32 hosts with
-/// `w32_barrier_opt()` active.
+/// A/B validation is completed.
+/// `BARRIERS` (intra-block dead-tail/adjacent/RAR barrier deletion) is masked
+/// out unconditionally: deleting a barrier inside one arm of a per-wave branch
+/// or an early-exit `Term::Ret` block desynchronizes CTA `bar.sync` counts
+/// across warps in multi-wave threadgroups.
 pub(super) fn effective_module_passes(mut passes: u32) -> u32 {
+    passes &= !super::bitcode::opt::BARRIERS;
     if !super::lower::host_uses_wave32() {
-        passes &= !(super::bitcode::opt::MASKED_SELECT | super::bitcode::opt::BARRIERS);
-    } else if !super::w32_barrier_opt() {
-        passes &= !super::bitcode::opt::BARRIERS;
+        passes &= !super::bitcode::opt::MASKED_SELECT;
     }
     passes
 }
@@ -1442,8 +1444,9 @@ mod tests {
             let b = s.entry;
             let mode9 = s.m.i32(9);
             let voidt = s.t.void;
-            // Consecutive TGSM barriers before ret: BARRIERS eliminates them on Wave32,
-            // while Wave64 must leave the emitted DXIL bit-identical to opt_on=false.
+            // Consecutive TGSM barriers before ret: intra-block BARRIERS deletion is
+            // disabled on both Wave64 and Wave32 to preserve CTA bar.sync parity across
+            // per-wave branches and early exits.
             s.op(b, "barrier", Attr::NoUnwind, voidt, 80, &[mode9]);
             s.op(b, "barrier", Attr::NoUnwind, voidt, 80, &[mode9]);
             s.m.terminate(b, Term::Ret);
@@ -1460,9 +1463,9 @@ mod tests {
             "LARP_W32_BARRIER_OPT=1 must be a bit-exact no-op on Wave64 hosts"
         );
         assert_eq!(w32_off, w64_off);
-        assert!(
-            w32_on.len() < w32_off.len(),
-            "LARP_W32_BARRIER_OPT=1 should still run BARRIERS on Wave32 hosts"
+        assert_eq!(
+            w32_on, w32_off,
+            "intra-block BARRIERS deletion must remain disabled on Wave32 to preserve CTA bar.sync parity"
         );
     }
 }

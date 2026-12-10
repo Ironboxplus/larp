@@ -1462,6 +1462,12 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
     if !crate::host::read_title(from as *const u8, into) {
         return None;
     }
+    let padded = (size as usize).max(1).next_multiple_of(256);
+    if (size as usize) < padded {
+        // SAFETY: `scratch_view` hands back `padded` bytes of list scratch memory;
+        // zero the tail so reads in `[size .. padded)` never see reused ring garbage.
+        unsafe { std::ptr::write_bytes(to.add(size as usize), 0, padded - size as usize) };
+    }
     Some(Constants::Copied(buffer.to_owned(), offset))
 }
 
@@ -1599,6 +1605,12 @@ fn table_constants(
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
     }
     let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
+    let padded = (size as usize).max(1).next_multiple_of(256);
+    if (size as usize) < padded {
+        // SAFETY: `scratch_view` hands back `padded` bytes of list scratch memory;
+        // zero the tail so reads in `[size .. padded)` never see reused ring garbage.
+        unsafe { std::ptr::write_bytes(to.add(size as usize), 0, padded - size as usize) };
+    }
     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
@@ -4429,7 +4441,50 @@ impl State {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let (host, _, bytes) = self.direct_entry(compute, d)?;
-        let (address, size) = bytes?;
+        let (address, size, non_constant_view) = bytes?;
+        if let Some(view) = non_constant_view {
+            // Buffer SRVs (`View::Shader` / `View::Placed`) at a promoted constant entry
+            // may hold same-list GPU writes in `shadow.buffer` and have exact byte bounds
+            // `size` (NOT rounded up to 256 bytes). Resolve the exact buffer shadow via
+            // `buffer_copy(&view)` (matching staged UAV writes) with exact zero-padding
+            // past `size` instead of stale CPU scratch.
+            let end = u64::from(d.end);
+            if end == 0 {
+                return None;
+            }
+            let shadow = crate::descriptor::host::buffer_copy(&view)
+                .map(|(found, _, _)| found.shared())
+                .or_else(|| self.memo.find(address, u64::from(size), Asker::Constants));
+            if let Some(shadow) = shadow {
+                shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
+                if size >= d.end
+                    && shadow.left(address) >= end
+                    && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(16))
+                {
+                    list.keep(&shadow.buffer);
+                    // SAFETY: a live buffer held by the shadow and kept on `list`.
+                    let gpu = unsafe { shadow.buffer.GetGPUVirtualAddress() };
+                    return Some(gpu + offset);
+                }
+                let copy = u64::from(size.min(d.end));
+                let gpu = list.card_constants_padded(&shadow, address, copy, end);
+                if gpu.is_none() {
+                    once!("table constant view: no memory for its root SRV's bytes, it reads zeros");
+                }
+                return gpu;
+            }
+            let copy = usize::try_from(size.min(d.end)).unwrap_or(0);
+            let Some((gpu, to)) = list.scratch(end) else {
+                once!("table constant view: no memory for its root SRV's bytes, it reads zeros");
+                return None;
+            };
+            // SAFETY: `end` bytes of the list's scratch memory, which it holds until its reset.
+            unsafe { std::ptr::write_bytes(to, 0, end as usize) };
+            if copy > 0 {
+                list.defer_fill(to, address as *const u8, copy, crate::host::StepFrom::FillTable);
+            }
+            return Some(gpu);
+        }
         let key = (address, size, d.end);
         if let Some(gpu) = self.direct.get(list.refresh_key(), key) {
             return gpu;
@@ -4448,7 +4503,8 @@ impl State {
         if gpu.is_none() {
             once!("table constant view: no memory for its root SRV's bytes, it reads zeros");
         }
-        if keep {
+        // Never cache transient `None` (zeros) in `DirectMemo` for the rest of the epoch.
+        if keep && gpu.is_some() {
             self.direct.put(key, gpu);
         }
         gpu
@@ -4456,13 +4512,16 @@ impl State {
 
     /// The entry root SRV `d` of a stage names, as a table's list finds it (`stage_lists`,
     /// `list_entry`), in the bound view heap before its end: the heap's host side and key,
-    /// and the bytes (address, size) its constants are; none for no view, the null view or
-    /// a view of no buffer (zeros). None with no table or no view heap.
+    /// and `(address, size, non_constant_view)` where `None` means `View::Constant` and
+    /// `Some(view)` carries a non-constant buffer SRV for exact `buffer_copy(&view)`
+    /// resolution; none for no view, the null view or a view of no buffer (zeros).
+    /// None with no table or no view heap.
+    #[allow(clippy::type_complexity)]
     fn direct_entry(
         &self,
         compute: bool,
         d: larp_shader::emit::DirectConstant,
-    ) -> Option<(&'static crate::descriptor::host::HostHeap, usize, Option<(u64, u32)>)> {
+    ) -> Option<(&'static crate::descriptor::host::HostHeap, usize, Option<(u64, u32, Option<View>)>)> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let heap: &'static crate::descriptor::Heap = match self.heaps[0] {
@@ -4481,9 +4540,10 @@ impl State {
         let Some(view) = crate::descriptor::view(table + u64::from(d.entry) * 32) else {
             return none;
         };
+        let is_constant = matches!(view, View::Constant(..));
         // Diagnostics: another view's record at an entry read as constants (`list_entry`).
         #[cfg(feature = "diagnostics")]
-        drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(!matches!(view, View::Constant(..))));
+        drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(!is_constant));
         let Some((address, size)) = direct_bytes(&view, d.end) else {
             once!("table constant view: its root SRV's entry holds a view of no buffer, it reads zeros");
             return none;
@@ -4493,7 +4553,8 @@ impl State {
             drawstat::add(drawstat::CONSTANTS_NULL, 1);
             return none;
         }
-        Some((host, heap_key, Some((address, size))))
+        let non_constant_view = (!is_constant).then_some(view);
+        Some((host, heap_key, Some((address, size, non_constant_view))))
     }
 
     /// The GPU handle of the one-view table root SRV `d` of a stage is bound as
@@ -4504,16 +4565,54 @@ impl State {
     /// but for a copy of the bytes where the list stands. None: no view heap or no free slot.
     fn direct_table(&mut self, list: &HostList, compute: bool, d: larp_shader::emit::DirectConstant) -> Option<u64> {
         let (host, heap_key, bytes) = self.direct_entry(compute, d)?;
-        let Some((address, size)) = bytes else {
+        let Some((address, size, non_constant_view)) = bytes else {
             let index = self.null_constants(heap_key, host)?;
             return Some(host.gpu_handle(index).ptr);
         };
+        if let Some(view) = non_constant_view {
+            let index = self.single(heap_key, host)?;
+            let raw_len = u64::from(size).next_multiple_of(4);
+            let shadow = crate::descriptor::host::buffer_copy(&view)
+                .map(|(found, _, _)| found.shared())
+                .or_else(|| self.memo.find(address, u64::from(size), Asker::Constants));
+            if let Some(shadow) = shadow {
+                shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
+                if size.is_multiple_of(4)
+                    && shadow.left(address) >= u64::from(size)
+                    && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(16))
+                {
+                    host.raw_at(index, &shadow.buffer, offset, u64::from(size));
+                    return Some(host.gpu_handle(index).ptr);
+                }
+                if let Some((buf, off)) = list.card_constants_at(&shadow, address, u64::from(size)) {
+                    host.raw_at(index, &buf, off, raw_len);
+                    return Some(host.gpu_handle(index).ptr);
+                }
+                // Do NOT fall through to stale CPU scratch when a GPU shadow exists.
+                once!("table constant view: no memory for its one-view table's bytes, it reads zeros");
+                host.null_raw_at(index);
+                return Some(host.gpu_handle(index).ptr);
+            }
+            if let Some((buf, off, _, to)) = list.scratch_view(u64::from(size)) {
+                let padded = (size as usize).max(1).next_multiple_of(256);
+                if (size as usize) < padded {
+                    // SAFETY: `scratch_view` hands back `padded` bytes of list scratch memory.
+                    unsafe { std::ptr::write_bytes(to.add(size as usize), 0, padded - size as usize) };
+                }
+                list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
+                host.raw_at(index, &buf, off, raw_len);
+                return Some(host.gpu_handle(index).ptr);
+            }
+            once!("table constant view: no memory for its one-view table's bytes, it reads zeros");
+            host.null_raw_at(index);
+            return Some(host.gpu_handle(index).ptr);
+        }
         let key = (address, size, d.end);
         if let Some(handle) = self.direct.lookup(list.refresh_key(), key, true) {
             return handle;
         }
         let at = table_constants(list, host, &mut self.memo, address, size);
-        let keep = !matches!(at, Some(Constants::Copied(..)));
+        let keep = at.is_some() && !matches!(at, Some(Constants::Copied(..)));
         let index = self.single(heap_key, host)?;
         match at {
             Some(Constants::InHeap(units)) => {
@@ -4575,7 +4674,10 @@ impl State {
         // SAFETY: a live buffer.
         let (width, gpu) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
         match direct_plan(source, width.saturating_sub(offset), size, d.end) {
-            DirectPlan::InPlace => Some((gpu + offset, false)),
+            DirectPlan::InPlace => {
+                list.keep(&buffer);
+                Some((gpu + offset, false))
+            }
             // Read past what a list read: the view's bytes, then zeros up to `end`.
             DirectPlan::Padded { copy, on_card: false } => {
                 once!("table constant view: its root SRV is read past what a list read, it is filled with zeros after");
