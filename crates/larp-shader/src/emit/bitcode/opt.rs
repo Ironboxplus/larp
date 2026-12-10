@@ -105,9 +105,18 @@ pub const MASKED_SELECT: u32 = 2048;
 /// `barrier(9)` before `Term::Ret`.
 pub const BARRIERS: u32 = 4096;
 /// The passes over the module.
+/// All module pass bits (including opt-in passes `HOIST`, `LICM`, `MASKED_SELECT`,
+/// and `BARRIERS`).
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | LICM | COALESCE | FINITE_MUL | MASKED_SELECT | BARRIERS;
-/// Every pass.
+/// Every bit (`LARP_SHADER_OPT` accepts any subset of this mask).
 pub const ALL: u32 = MODULE | FIRST;
+/// Default module passes when `LARP_SHADER_OPT` is unset.
+/// Excludes `HOIST` and `LICM` (which bloat VGPR live ranges on NVIDIA Ada Wave32
+/// and regress frame time; `LICM` also has conditional-load / UAV-alias hazards),
+/// `MASKED_SELECT` (0.0 FPS on NVIDIA), and `BARRIERS` (CTA desync).
+pub const DEFAULT_MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | COALESCE | FINITE_MUL;
+/// Default pass mask when `LARP_SHADER_OPT` is unset.
+pub const DEFAULT_ALL: u32 = DEFAULT_MODULE | FIRST;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -2730,6 +2739,29 @@ impl Module {
                 Some((32, s)) if s < 32 => of(*a) >> s,
                 _ => u32::MAX,
             },
+            Op::Bin(Bin::Shl, a, b) => match self.int_k(*b) {
+                Some((32, s)) if s < 32 => {
+                    let shifted = u64::from(of(*a)) << s;
+                    if shifted <= u64::from(u32::MAX) {
+                        shifted as u32
+                    } else {
+                        u32::MAX
+                    }
+                }
+                _ => u32::MAX,
+            },
+            Op::Bin(Bin::Mul, a, b) => {
+                let prod = u64::from(of(*a)) * u64::from(of(*b));
+                if prod <= u64::from(u32::MAX) {
+                    prod as u32
+                } else {
+                    u32::MAX
+                }
+            }
+            Op::Bin(Bin::URem, _, b) => match self.int_k(*b) {
+                Some((32, d)) if d > 0 => (d as u32) - 1,
+                _ => u32::MAX,
+            },
             Op::Bin(Bin::Add, a, b) => of(*a).saturating_add(of(*b)),
             Op::Cast(Cast::ZExt, x) => match self.int_bits(self.type_of(*x)) {
                 Some(bits) if bits < 32 => mask(bits) as u32,
@@ -3125,6 +3157,8 @@ impl Module {
                 (Some(38), Some(a), Some(b)) => Some((a as i32).min(b as i32) as u32),
                 (Some(39), Some(a), Some(b)) => Some(a.max(b)),
                 (Some(40), Some(a), Some(b)) => Some(a.min(b)),
+                (Some(40), None, Some(kb)) if self.u32_upper_bound(a, 8) <= kb => return Some(a),
+                (Some(40), Some(ka), None) if self.u32_upper_bound(b, 8) <= ka => return Some(b),
                 _ => None,
             },
             // Ibfe (51), Ubfe (52): (opcode, width, offset, value).
@@ -3363,7 +3397,7 @@ impl Module {
 
 
     /// What kind of instruction `i` is for merging.
-    fn class(&self, effects: &[Effect], i: u32) -> Effect {
+    pub(super) fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
             | Op::Cast(..)
@@ -4684,6 +4718,149 @@ impl Module {
                 &mut round,
                 &mut any_changed,
             );
+
+            // Phase 4: thread single-predecessor empty trampolines `p -> e -> t` into
+            // PHI-bearing target blocks `t` when all five safety preconditions hold:
+            // (1) `e` is live, empty, phi-free `Br(t)` (`e != 0`, `t != 0`, `t != e`,
+            //     `!t.phis.is_empty()`) with unique live predecessor `p != e` ending in `CondBr`.
+            // (2) `p` is not already a predecessor of `t` (other arm != `t` and no PHI in `t`
+            //     already references `p`).
+            // (3) `t` does not dominate `p` (prevents back-edge / shared-latch creation).
+            // (4) `p -> e -> t` does not exit any natural loop `h` that does not dominate `t`
+            //     (preserves dedicated loop exits into multi-predecessor blocks).
+            // (5) Rewrite `p`'s terminator, update `(v, e) -> (v, p)` in `t`'s PHIs, and reap `e`.
+            let phi_trampolines: Vec<(usize, usize)> = (1..n)
+                .filter_map(|e| {
+                    if reached[e]
+                        && pred_count[e] == 1
+                        && self.blocks[e].phis.is_empty()
+                        && self.blocks[e].body.is_empty()
+                        && let Some(Term::Br(t)) = self.blocks[e].term
+                        && t != 0
+                        && t != e
+                        && reached[t]
+                        && !self.blocks[t].phis.is_empty()
+                    {
+                        Some((e, t))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            if !phi_trampolines.is_empty() {
+                let (rpo, preds, idom) = self.analyze();
+                let dominates = |a: usize, mut b: usize| loop {
+                    if a == b {
+                        return true;
+                    }
+                    if b == 0 || idom[b] == usize::MAX {
+                        return false;
+                    }
+                    b = idom[b];
+                };
+                let mut latches: Vec<Vec<usize>> = vec![Vec::new(); n];
+                for &h in &rpo {
+                    for &u in &preds[h] {
+                        if dominates(h, u) {
+                            latches[h].push(u);
+                        }
+                    }
+                }
+                let mut vis_mark = vec![0u32; n];
+                let mut vis_gen = 0u32;
+                let mut stk: Vec<usize> = Vec::new();
+                let mut exits_loop = |p: usize, t: usize| -> bool {
+                    let mut h = p;
+                    loop {
+                        if dominates(h, t) {
+                            return false;
+                        }
+                        if !latches[h].is_empty() {
+                            if p == h {
+                                return true;
+                            }
+                            vis_gen += 1;
+                            vis_mark[h] = vis_gen;
+                            stk.clear();
+                            for &u in &latches[h] {
+                                if u == p {
+                                    return true;
+                                }
+                                if vis_mark[u] != vis_gen {
+                                    vis_mark[u] = vis_gen;
+                                    stk.push(u);
+                                }
+                            }
+                            while let Some(cur) = stk.pop() {
+                                for &pr in &preds[cur] {
+                                    if pr == p {
+                                        return true;
+                                    }
+                                    if vis_mark[pr] != vis_gen {
+                                        vis_mark[pr] = vis_gen;
+                                        stk.push(pr);
+                                    }
+                                }
+                            }
+                        }
+                        if h == 0 || idom[h] == usize::MAX || idom[h] == h {
+                            return false;
+                        }
+                        h = idom[h];
+                    }
+                };
+
+                for (e, t) in phi_trampolines {
+                    if !reached[e] || !reached[t] || preds[e].len() != 1 {
+                        continue;
+                    }
+                    let p = preds[e][0];
+                    if p == e || !reached[p] {
+                        continue;
+                    }
+                    let Some(Term::CondBr(c, a, b)) = self.blocks[p].term else {
+                        continue;
+                    };
+                    let (new_term, other) = if a == e && b != e {
+                        (Term::CondBr(c, t, b), b)
+                    } else if b == e && a != e {
+                        (Term::CondBr(c, a, t), a)
+                    } else {
+                        continue;
+                    };
+                    if other == t {
+                        continue;
+                    }
+                    let already_in_phi = self.blocks[t].phis.iter().any(|&phi| {
+                        matches!(
+                            &self.insts[phi as usize].op,
+                            Op::Phi(inc) if inc.iter().any(|&(_, from)| from == p)
+                        )
+                    });
+                    if already_in_phi {
+                        continue;
+                    }
+                    if dominates(t, p) || exits_loop(p, t) {
+                        continue;
+                    }
+                    self.blocks[p].term = Some(new_term);
+                    for &phi in &self.blocks[t].phis {
+                        if let Op::Phi(incoming) = &mut self.insts[phi as usize].op {
+                            for (_, from) in incoming.iter_mut() {
+                                if *from == e {
+                                    *from = p;
+                                }
+                            }
+                        }
+                    }
+                    reached[e] = false;
+                    self.blocks[e].term = None;
+                    pred_count[e] = 0;
+                    round = true;
+                    any_changed = true;
+                }
+            }
 
             // Phase 3C: shorten any surviving trampoline chains (critical-edge splitters).
             for e in 1..n {
@@ -6700,77 +6877,12 @@ impl Module {
             }
         };
 
-        let abs_f32_bits_src = |m: &Self, v: V| -> Option<V> {
-            let V::Inst(ai) = v else { return None };
-            let Op::Bin(Bin::And, x, y) = m.insts[ai as usize].op else {
-                return None;
-            };
-            let masked = if m.int_k(y) == Some((32, 0x7FFF_FFFF)) {
-                x
-            } else if m.int_k(x) == Some((32, 0x7FFF_FFFF)) {
-                y
-            } else {
-                return None;
-            };
-            let V::Inst(bi) = masked else { return None };
-            let Op::Cast(Cast::Bitcast, f) = m.insts[bi as usize].op else {
-                return None;
-            };
-            is_float_ty(m, m.type_of(f)).then_some(f)
-        };
-
         let mut repl: Vec<Option<V>> = vec![None; n_insts];
         let mut changed = false;
-        let mut bool_yes: Option<V> = None;
-        let mut bool_no: Option<V> = None;
 
         for &b in &tree.order {
             for pos in 0..self.blocks[b].body.len() {
                 let i = self.blocks[b].body[pos];
-                // Fold provably non-NaN unordered/ordered compares and bit-level
-                // `(|bits(f)| > 0x7F80_0000)` NaN guards (eliminating the 9-10
-                // instruction NaN-payload fixups emitted around hardware f32->f16
-                // conversions whenever the source float is provably non-NaN).
-                if let Op::Cmp(p, x, y) = self.insts[i as usize].op {
-                    let fold_bool: Option<bool> = match p {
-                        pred::UNO | pred::ORD if is_float_ty(self, self.type_of(x)) => {
-                            let bx = get_bound(self, &bounds, x);
-                            let by = get_bound(self, &bounds, y);
-                            (bx.no_nan && by.no_nan).then_some(p == pred::ORD)
-                        }
-                        pred::IUGT if self.int_k(y) == Some((32, 0x7F80_0000)) => {
-                            abs_f32_bits_src(self, x)
-                                .filter(|&f| get_bound(self, &bounds, f).no_nan)
-                                .map(|_| false)
-                        }
-                        pred::IULT if self.int_k(x) == Some((32, 0x7F80_0000)) => {
-                            abs_f32_bits_src(self, y)
-                                .filter(|&f| get_bound(self, &bounds, f).no_nan)
-                                .map(|_| false)
-                        }
-                        pred::IULE if self.int_k(y) == Some((32, 0x7F80_0000)) => {
-                            abs_f32_bits_src(self, x)
-                                .filter(|&f| get_bound(self, &bounds, f).no_nan)
-                                .map(|_| true)
-                        }
-                        pred::IUGE if self.int_k(x) == Some((32, 0x7F80_0000)) => {
-                            abs_f32_bits_src(self, y)
-                                .filter(|&f| get_bound(self, &bounds, f).no_nan)
-                                .map(|_| true)
-                        }
-                        _ => None,
-                    };
-                    if let Some(val) = fold_bool {
-                        let c = if val {
-                            *bool_yes.get_or_insert_with(|| self.bool(true))
-                        } else {
-                            *bool_no.get_or_insert_with(|| self.bool(false))
-                        };
-                        repl[i as usize] = Some(c);
-                        changed = true;
-                    }
-                    continue;
-                }
                 let Op::Select(cond, t_v, f_v) = self.insts[i as usize].op else {
                     continue;
                 };
@@ -10143,7 +10255,11 @@ mod tests {
         assert_eq!((DEAD | FOLD | REUSE | FACTS | LOADS | FIRST | FIXED) & HOIST, 0);
         assert_eq!(MODULE & HOIST, HOIST);
         assert_eq!(ALL, 8191);
-        assert_eq!(crate::emit::parse_shader_opt(None), ALL);
+        assert_eq!(crate::emit::parse_shader_opt(None), DEFAULT_ALL);
+        assert_eq!(
+            crate::emit::parse_shader_opt(None) & (HOIST | LICM | MASKED_SELECT | BARRIERS),
+            0
+        );
         assert_eq!(crate::emit::parse_shader_opt(Some("0x1f7f")), ALL & !HOIST);
         assert_eq!(crate::emit::parse_shader_opt(Some("0x80")), HOIST);
 
@@ -10164,9 +10280,9 @@ mod tests {
         let without = k.m.write();
 
         let (mut k, _, chain) = build();
-        k.m.optimise(crate::emit::parse_shader_opt(None) & MODULE);
+        k.m.optimise((crate::emit::parse_shader_opt(None) | HOIST) & MODULE);
         for v in chain {
-            assert_eq!(home(&k.m, v), Some(k.b), "{v:?} must leave the loop by default");
+            assert_eq!(home(&k.m, v), Some(k.b), "{v:?} must leave the loop when HOIST is opted in");
         }
         assert_ne!(k.m.write(), without);
     }
@@ -10335,7 +10451,7 @@ mod tests {
         assert_eq!(crate::emit::parse_shader_opt(Some("127")) & LICM, 0);
         assert_eq!(crate::emit::parse_shader_opt(Some("256")), LICM);
         assert_eq!(crate::emit::parse_shader_opt(Some("383")), 383);
-        assert_ne!(crate::emit::parse_shader_opt(None) & LICM, 0);
+        assert_eq!(crate::emit::parse_shader_opt(None) & LICM, 0);
 
         // A/B `127` vs `383` on a hoistable loop: bit off adds no preheader and
         // leaves invariants inside the loop; bit on hoists them.
@@ -11572,8 +11688,8 @@ mod tests {
             count_selects(&m)
         };
 
-        assert_eq!(run_nan_pack(true, true), 0, "provably non-NaN fcmp uno select must fold away");
-        assert_eq!(run_nan_pack(true, false), 0, "provably non-NaN bit-level IUGT NaN select must fold away");
+        assert_eq!(run_nan_pack(true, true), 1, "FINITE_MUL must preserve fcmp uno NaN guards");
+        assert_eq!(run_nan_pack(true, false), 1, "FINITE_MUL must preserve bit-level IUGT NaN guards");
         assert_eq!(run_nan_pack(false, true), 1, "unknown float fcmp uno select must be preserved");
         assert_eq!(run_nan_pack(false, false), 1, "unknown float bit-level IUGT NaN select must be preserved");
     }

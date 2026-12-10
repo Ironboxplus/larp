@@ -85,7 +85,7 @@ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
 /// Translator switches hashed via their effective host-gated value in
 /// [`translation_settings_for`] rather than raw env strings, so toggling them
 /// on hosts where they are a no-op (e.g. Wave64) does not invalidate warm manifests.
-const EFFECTIVE_TRANSLATION_VARS: [&str; 1] = ["LARP_W32_BARRIER_OPT"];
+const EFFECTIVE_TRANSLATION_VARS: [&str; 2] = ["LARP_W32_BARRIER_OPT", "LARP_IEEE_MUL"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -590,6 +590,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&[
         u8::from(larp_shader::emit::host_uses_wave32()),
         u8::from(larp_shader::emit::w32_barrier_opt()),
+        u8::from(larp_shader::emit::ieee_mul()),
     ]);
     // `LARP_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
     // under another mode must not be reused.

@@ -2788,4 +2788,242 @@ mod gpu {
             assert_eq!(got, oracle, "MASKED_SELECT ({backend}) oracle mismatch on {case:#x?}");
         });
     }
+
+    fn mesh_export_folds(threads: u32, wave64: bool, host_wave32: bool) -> bool {
+        let mut words = vec![0xD765_0000, 193 | 128 << 9];
+        if wave64 {
+            words.extend([0xD766_0000, 193 | 256 << 9]);
+        }
+        let exp = |target: u32, en: u32| [0xF800_0000 | 1 << 11 | target << 4 | en, 0];
+        words.extend(exp(12, 0xF));
+        words.extend(exp(20, 0x1));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads,
+                max_vertices: threads,
+                max_primitives: threads,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let was = lower::TEST_HOST_WAVE.replace(Some(if host_wave32 { 32 } else { 64 }));
+        let folds_before = super::super::shader::MESH_FOLDS.get();
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
+        let shader = super::super::emit(&c, &native, &p, &st, &io, &res);
+        lower::TEST_HOST_WAVE.set(was);
+        let shader = shader.expect("emit");
+        assert_eq!(shader.stage, HwStage::Ms);
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        super::super::shader::MESH_FOLDS.get() > folds_before
+    }
+
+    #[test]
+    fn a_console_mesh_program_of_128_lanes_folds_through_emit_on_waves_of_32() {
+        for wave64 in [false, true] {
+            assert!(mesh_export_folds(128, wave64, true), "wave64 {wave64}, host wave32");
+            assert!(!mesh_export_folds(128, wave64, false), "wave64 {wave64}, host wave64");
+        }
+        assert!(!mesh_export_folds(32, false, true), "one host wave");
+    }
+
+    mod div_chain_tests {
+        use super::*;
+        use crate::emit::{HostShader, host};
+
+        const fn vop2(op: u32, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+            ((op & 0x3F) << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+        }
+        const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+            [
+                (0x35 << 26) | ((op as u32 & 0x3FF) << 16) | vdst as u32,
+                ((src2 as u32 & 0x1FF) << 18) | ((src1 as u32 & 0x1FF) << 9) | (src0 as u32 & 0x1FF),
+            ]
+        }
+        const fn vop3_neg(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16, neg: u8) -> [u32; 2] {
+            [
+                (0x35 << 26) | ((op as u32 & 0x3FF) << 16) | vdst as u32,
+                ((neg as u32 & 7) << 29)
+                    | ((src2 as u32 & 0x1FF) << 18)
+                    | ((src1 as u32 & 0x1FF) << 9)
+                    | (src0 as u32 & 0x1FF),
+            ]
+        }
+        const fn vop3b(op: u16, vdst: u8, sdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+            [
+                (0x35 << 26) | ((op as u32 & 0x3FF) << 16) | ((sdst as u32 & 0x7F) << 8) | vdst as u32,
+                ((src2 as u32 & 0x1FF) << 18) | ((src1 as u32 & 0x1FF) << 9) | (src0 as u32 & 0x1FF),
+            ]
+        }
+
+        fn run_both_backends(sh: &HostShader, cases: &[[u32; 4]]) -> Vec<(&'static str, Vec<u32>)> {
+            let _one = host::GPU_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for (warp, label) in [(false, "hardware"), (true, "warp")] {
+                if let Ok(host) = device(warp) {
+                    let res = run(&host, sh, cases, None)
+                        .unwrap_or_else(|e| panic!("{label} dispatch failed: {e}"));
+                    out.push((label, res));
+                }
+            }
+            assert!(!out.is_empty(), "neither hardware nor WARP D3D12 device available");
+            out
+        }
+
+        #[test]
+        fn div_chain_fold_matches_ieee_on_gpu() {
+            let mut body = Vec::new();
+            body.extend_from_slice(&vop3b(0x16d, 5, 12, vgpr(1), vgpr(2), vgpr(1)));
+            body.extend_from_slice(&vop3b(0x16d, 6, 106, vgpr(2), vgpr(2), vgpr(1)));
+            body.push(vop1(0x02a, 7, vgpr(6)));
+            body.extend_from_slice(&vop3_neg(0x14b, 8, vgpr(6), vgpr(7), 242, 1));
+            body.extend_from_slice(&vop3(0x14b, 7, vgpr(8), vgpr(7), vgpr(7)));
+            body.push(vop2(0x08, 8, vgpr(5), 7));
+            body.extend_from_slice(&vop3_neg(0x14b, 9, vgpr(6), vgpr(8), vgpr(5), 1));
+            body.extend_from_slice(&vop3(0x16f, 8, vgpr(9), vgpr(7), vgpr(8)));
+            body.extend_from_slice(&vop3(0x15f, 0, vgpr(8), vgpr(2), vgpr(1)));
+
+            let mut body_unfolded = body[..body.len() - 2].to_vec();
+            body_unfolded.push(vop2(0x03, 8, 128, 8));
+            body_unfolded.extend_from_slice(&vop3(0x15f, 0, vgpr(8), vgpr(2), vgpr(1)));
+
+            let sh_fold = build_valu_cs(&body);
+            let sh_unfolded = build_valu_cs(&body_unfolded);
+            assert!(
+                sh_fold.dxil.len() + 400 < sh_unfolded.dxil.len(),
+                "folded fdiv should shrink DXIL significantly: fold={} unfolded={}",
+                sh_fold.dxil.len(),
+                sh_unfolded.dxil.len()
+            );
+
+            let cases: Vec<[u32; 4]> = vec![
+                [1.0f32.to_bits(), 3.0f32.to_bits(), 0, 0],
+                [(-7.5f32).to_bits(), 2.25f32.to_bits(), 0, 0],
+                [1e35f32.to_bits(), 1e-35f32.to_bits(), 0, 0],
+                [(-1e35f32).to_bits(), 1e-35f32.to_bits(), 0, 0],
+                [1e-35f32.to_bits(), 1e35f32.to_bits(), 0, 0],
+                [(-1e-35f32).to_bits(), 1e35f32.to_bits(), 0, 0],
+                [0x0040_0000, 2.0f32.to_bits(), 0, 0],
+                [0x0080_0000, 4.0f32.to_bits(), 0, 0],
+                [1.0f32.to_bits(), 0x0040_0000, 0, 0],
+                [0.0f32.to_bits(), 0.0f32.to_bits(), 0, 0],
+                [f32::INFINITY.to_bits(), f32::INFINITY.to_bits(), 0, 0],
+                [1.0f32.to_bits(), 0.0f32.to_bits(), 0, 0],
+                [(-1.0f32).to_bits(), 0.0f32.to_bits(), 0, 0],
+                [1.0f32.to_bits(), (-0.0f32).to_bits(), 0, 0],
+                [0.0f32.to_bits(), (-2.0f32).to_bits(), 0, 0],
+                [(-0.0f32).to_bits(), (-2.0f32).to_bits(), 0, 0],
+                [1.0f32.to_bits(), f32::INFINITY.to_bits(), 0, 0],
+                [f32::INFINITY.to_bits(), (-2.0f32).to_bits(), 0, 0],
+                [0x7FC0_0000, 1.0f32.to_bits(), 0, 0],
+                [1.0f32.to_bits(), 0x7FC0_0000, 0, 0],
+            ];
+            let base = run_both_backends(&sh_unfolded, &cases);
+            let fold = run_both_backends(&sh_fold, &cases);
+            for ((label, rb), (_, rf)) in base.iter().zip(fold.iter()) {
+                for (&[n, d, ..], (&gb, &gf)) in cases.iter().zip(rb.iter().zip(rf.iter())) {
+                    let fb = f32::from_bits(gb);
+                    let ff = f32::from_bits(gf);
+                    if fb.is_nan() {
+                        assert!(ff.is_nan(), "{label} {n:#x}/{d:#x}: expected NaN, got {gf:#x}");
+                    } else if fb.is_infinite() || gb == 0 || gb == 0x8000_0000 {
+                        assert_eq!(gf, gb, "{label} {n:#x}/{d:#x}: got {gf:#x}, want {gb:#x}");
+                    } else {
+                        let ulp = gb.abs_diff(gf);
+                        assert!(ulp <= 2, "{label} {n:#x}/{d:#x}: ulp={ulp} got {gf:#x} want {gb:#x}");
+                    }
+                }
+            }
+        }
+    }
+
+    mod ushort_mod4_tests {
+        use super::*;
+        use crate::emit::{HostShader, host};
+
+        const fn vop2(op: u32, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+            ((op & 0x3F) << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+        }
+
+        fn run_both_backends(sh: &HostShader, cases: &[[u32; 4]]) -> Vec<(&'static str, Vec<u32>)> {
+            let _one = host::GPU_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for (warp, label) in [(false, "hardware"), (true, "warp")] {
+                if let Ok(host) = device(warp) {
+                    let res = run(&host, sh, cases, None)
+                        .unwrap_or_else(|e| panic!("{label} dispatch failed: {e}"));
+                    out.push((label, res));
+                }
+            }
+            assert!(!out.is_empty(), "neither hardware nor WARP D3D12 device available");
+            out
+        }
+
+        #[test]
+        fn buffer_load_ushort_aligned_and_straddling_match_on_gpu() {
+            const fn buffer_load_ushort_offen(vdst: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+                [
+                    0x38 << 26 | 0x0A << 18 | 1 << 12,
+                    0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdst as u32) << 8 | vaddr as u32,
+                ]
+            }
+
+            let mut body_even = vec![vop2(0x1a, 5, 128 + 1, 1)];
+            body_even.extend_from_slice(&buffer_load_ushort_offen(0, 5, 8));
+            let body_any = buffer_load_ushort_offen(0, 1, 8);
+            let sh_even = build_valu_cs(&body_even);
+            let sh_any = build_valu_cs(&body_any);
+            assert!(
+                sh_even.dxil.len() < sh_any.dxil.len(),
+                "provably even buffer_load_ushort should elide 2nd rawBufferLoad: even={} any={}",
+                sh_even.dxil.len(),
+                sh_any.dxil.len()
+            );
+
+            let mut body_live = Vec::new();
+            body_live.extend_from_slice(&[vop1(0x001, 5, 0xFF), 0x3322_1100]);
+            body_live.extend_from_slice(&[vop1(0x001, 6, 0xFF), 0x7766_5544]);
+            body_live.extend_from_slice(&buffer_store_dword(5, 8, 4));
+            body_live.extend_from_slice(&buffer_store_dword(6, 8, 8));
+            body_live.push(vop2(0x1a, 5, 128 + 1, 1));
+            body_live.push(vop2(0x25, 5, 128 + 4, 5));
+            body_live.extend_from_slice(&buffer_load_ushort_offen(7, 5, 8));
+            body_live.push(vop2(0x25, 6, 128 + 4, 2));
+            body_live.extend_from_slice(&buffer_load_ushort_offen(8, 6, 8));
+            body_live.push(vop2(0x1a, 8, 128 + 16, 8));
+            body_live.push(vop2(0x1c, 0, vgpr(7), 8));
+            let sh_live = build_valu_cs(&body_live);
+            let cases = [[0, 1, 0, 0], [1, 3, 0, 0], [2, 2, 0, 0]];
+            let wants = [0x2211_1100u32, 0x4433_3322u32, 0x3322_5544u32];
+            for (backend, res) in run_both_backends(&sh_live, &cases) {
+                assert_eq!(res, wants, "buffer_load_ushort ({backend}) mismatch");
+            }
+        }
+    }
 }

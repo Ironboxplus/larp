@@ -455,6 +455,165 @@ impl Module {
         }
     }
 
+    /// Extracts the `u32` value of a 32-bit integer constant `v`.
+    pub(crate) fn i32_k(&self, v: V) -> Option<u32> {
+        match v {
+            V::Const(i) => {
+                let (ty, c) = &self.consts[i as usize];
+                match (&self.types[ty.0 as usize], c) {
+                    (TypeDef::Int(32), Const::Int(x)) => Some(*x as u32),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Evaluates a small tree of constant 32-bit integer arithmetic (e.g. `1 & 31`
+    /// emitted by un-folded shift masks prior to `opt.rs` constant folding).
+    fn eval_i32_k(&self, v: V, depth: u8) -> Option<u32> {
+        if let Some(k) = self.i32_k(v) {
+            return Some(k);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(id) = v else { return None };
+        match self.insts[id as usize].op {
+            Op::Bin(op, a, b) => {
+                let (ka, kb) = (self.eval_i32_k(a, depth - 1)?, self.eval_i32_k(b, depth - 1)?);
+                match op {
+                    Bin::Add => Some(ka.wrapping_add(kb)),
+                    Bin::Sub => Some(ka.wrapping_sub(kb)),
+                    Bin::Mul => Some(ka.wrapping_mul(kb)),
+                    Bin::And => Some(ka & kb),
+                    Bin::Or => Some(ka | kb),
+                    Bin::Xor => Some(ka ^ kb),
+                    Bin::Shl if kb < 32 => Some(ka.wrapping_shl(kb)),
+                    Bin::LShr if kb < 32 => Some(ka.wrapping_shr(kb)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Conservative 4-bit residue mask of `v % 4`: bit `r` (`0..=3`) is set when
+    /// `v % 4 == r` is possible. Values in `zero_mod4` are known multiples of 4
+    /// (such as raw-buffer `SLOT_SHIFTS` dwords, always `0 | 4 | 8 | 12`).
+    pub(crate) fn mod4_mask(&self, v: V, zero_mod4: &std::collections::HashSet<V>) -> u8 {
+        self.mod4_mask_depth(v, zero_mod4, 10)
+    }
+
+    fn mod4_mask_depth(&self, v: V, zero_mod4: &std::collections::HashSet<V>, depth: u8) -> u8 {
+        if let Some(k) = self.i32_k(v) {
+            return 1u8 << (k & 3);
+        }
+        if zero_mod4.contains(&v) {
+            return 0b0001;
+        }
+        if depth == 0 {
+            return 0b1111;
+        }
+        let V::Inst(id) = v else {
+            return 0b1111;
+        };
+        let convolve = |ma: u8, mb: u8, f: fn(u8, u8) -> u8| -> u8 {
+            let mut out = 0u8;
+            for ra in 0..4u8 {
+                if ma & (1 << ra) == 0 {
+                    continue;
+                }
+                for rb in 0..4u8 {
+                    if mb & (1 << rb) == 0 {
+                        continue;
+                    }
+                    out |= 1 << (f(ra, rb) & 3);
+                }
+            }
+            out
+        };
+        match &self.insts[id as usize].op {
+            Op::Bin(op, a, b) => match op {
+                Bin::Add => {
+                    let (ma, mb) = (
+                        self.mod4_mask_depth(*a, zero_mod4, depth - 1),
+                        self.mod4_mask_depth(*b, zero_mod4, depth - 1),
+                    );
+                    convolve(ma, mb, |x, y| x.wrapping_add(y))
+                }
+                Bin::Sub => {
+                    let (ma, mb) = (
+                        self.mod4_mask_depth(*a, zero_mod4, depth - 1),
+                        self.mod4_mask_depth(*b, zero_mod4, depth - 1),
+                    );
+                    convolve(ma, mb, |x, y| x.wrapping_add(4 - y))
+                }
+                Bin::Mul => {
+                    let (ma, mb) = (
+                        self.mod4_mask_depth(*a, zero_mod4, depth - 1),
+                        self.mod4_mask_depth(*b, zero_mod4, depth - 1),
+                    );
+                    convolve(ma, mb, |x, y| x * y)
+                }
+                Bin::And => {
+                    let (ma, mb) = (
+                        self.mod4_mask_depth(*a, zero_mod4, depth - 1),
+                        self.mod4_mask_depth(*b, zero_mod4, depth - 1),
+                    );
+                    convolve(ma, mb, |x, y| x & y)
+                }
+                Bin::Or => {
+                    let (ma, mb) = (
+                        self.mod4_mask_depth(*a, zero_mod4, depth - 1),
+                        self.mod4_mask_depth(*b, zero_mod4, depth - 1),
+                    );
+                    convolve(ma, mb, |x, y| x | y)
+                }
+                Bin::Xor => {
+                    let (ma, mb) = (
+                        self.mod4_mask_depth(*a, zero_mod4, depth - 1),
+                        self.mod4_mask_depth(*b, zero_mod4, depth - 1),
+                    );
+                    convolve(ma, mb, |x, y| x ^ y)
+                }
+                Bin::Shl => match self.eval_i32_k(*b, 4) {
+                    Some(0) => self.mod4_mask_depth(*a, zero_mod4, depth - 1),
+                    Some(1) => {
+                        let ma = self.mod4_mask_depth(*a, zero_mod4, depth - 1);
+                        let mut out = 0u8;
+                        if ma & 0b0101 != 0 {
+                            out |= 0b0001;
+                        }
+                        if ma & 0b1010 != 0 {
+                            out |= 0b0100;
+                        }
+                        out
+                    }
+                    Some(sh) if sh < 32 => 0b0001,
+                    _ => 0b1111,
+                },
+                _ => 0b1111,
+            },
+            Op::Select(_, t, f) => {
+                self.mod4_mask_depth(*t, zero_mod4, depth - 1)
+                    | self.mod4_mask_depth(*f, zero_mod4, depth - 1)
+            }
+            Op::Call(fid, args) => {
+                if self.funcs[*fid as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3
+                    && matches!(self.i32_k(args[0]), Some(37..=40))
+                {
+                    self.mod4_mask_depth(args[1], zero_mod4, depth - 1)
+                        | self.mod4_mask_depth(args[2], zero_mod4, depth - 1)
+                } else {
+                    0b1111
+                }
+            }
+            _ => 0b1111,
+        }
+    }
+
     /// The value of an f32 constant (unwrapping `bitcast` from `i32`); `None` for anything else.
     pub fn float_k(&self, mut v: V) -> Option<f32> {
         loop {
@@ -957,6 +1116,355 @@ impl Module {
             }
         }
         (rpo, preds, idom)
+    }
+
+    /// Waves of 32 (`Shader::try_fold_mesh_wave32`): folds a `32 * passes`-thread mesh shader
+    /// (`passes in 2..=4`) into a single 32-lane warp (`[32, 1, 1]`) executing `passes`
+    /// iterations (`flat = lane + iter * 32`), hoisting `setMeshOutputCounts`, `lane`, and
+    /// loop-invariant pure setup/handles out of the loop into block `0`.
+    pub(crate) fn fold_mesh_wave32(&mut self, passes: u32, i32t: Ty) -> bool {
+        use std::collections::HashSet;
+
+        if !(2..=4).contains(&passes) || self.blocks.is_empty() {
+            return false;
+        }
+        // Zero LDS / uninitialized globals.
+        if self.globals.iter().any(|g| g.init.is_none()) {
+            return false;
+        }
+        if !self.blocks[0].phis.is_empty() {
+            return false;
+        }
+        let old_n = self.blocks.len();
+        let reached = self.reached();
+        // Entry block 0 must have no predecessors.
+        for b in (0..old_n).filter(|&b| reached[b]) {
+            if successors(self.blocks[b].term).contains(&0) {
+                return false;
+            }
+        }
+
+        let effects = self.effects();
+        let mut counts_inst: Option<u32> = None;
+        let mut tid_insts: HashSet<u32> = HashSet::new();
+        let mut ret_count = 0usize;
+        let mut reads_first_lane = false;
+
+        for b in (0..old_n).filter(|&b| reached[b]) {
+            if matches!(self.blocks[b].term, Some(Term::Ret)) {
+                ret_count += 1;
+            }
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                match &self.insts[i as usize].op {
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => return false,
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                        let code = args.first().and_then(|&a| self.int_value(a));
+                        // Disallow barriers, UAV stores/atomics, discard.
+                        if code == Some(80)
+                            || short == "barrier"
+                            || short == "discard"
+                            || short.starts_with("bufferStore")
+                            || short.starts_with("rawBufferStore")
+                            || short.starts_with("textureStore")
+                            || short.starts_with("atomic")
+                        {
+                            return false;
+                        }
+                        // Disallow all quad ops and any wave op other than waveReadLaneFirst (118).
+                        if short.starts_with("quad")
+                            || (short.starts_with("wave") && code != Some(118))
+                        {
+                            return false;
+                        }
+                        reads_first_lane |= code == Some(118);
+                        // Strict Effect::Writes whitelist: only standard mesh output intrinsics.
+                        if self.class(&effects, i) == opt::Effect::Writes {
+                            let allowed_mesh_write = code == Some(168)
+                                || code == Some(169)
+                                || short.starts_with("storeVertexOutput")
+                                || short.starts_with("storePrimitiveOutput");
+                            if !allowed_mesh_write {
+                                return false;
+                            }
+                        }
+                        // Disallow threadId (93) and non-x threadIdInGroup (95).
+                        if code == Some(93) {
+                            return false;
+                        }
+                        if code == Some(95) {
+                            let comp = args.get(1).and_then(|&a| self.int_value(a));
+                            if comp != Some(0) {
+                                return false;
+                            }
+                            tid_insts.insert(i);
+                        } else if code == Some(96) {
+                            tid_insts.insert(i);
+                        } else if code == Some(168) {
+                            // setMeshOutputCounts must appear once in entry block 0 with constant counts.
+                            if b != 0 || counts_inst.is_some() {
+                                return false;
+                            }
+                            let v_const = args.get(1).is_some_and(|a| matches!(a, V::Const(_)));
+                            let p_const = args.get(2).is_some_and(|a| matches!(a, V::Const(_)));
+                            if !v_const || !p_const {
+                                return false;
+                            }
+                            counts_inst = Some(i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let Some(counts_inst) = counts_inst else {
+            return false;
+        };
+        if ret_count == 0 || tid_insts.is_empty() {
+            return false;
+        }
+        if reads_first_lane && ret_count > 1 {
+            return false;
+        }
+
+        // --- All preconditions verified. Perform exact SSA/CFG transform. ---
+        let old_body = std::mem::take(&mut self.blocks[0].body);
+        let old_term = self.blocks[0].term.take();
+        let old_entry = self.new_block();
+
+        for b in (1..old_n).filter(|&b| reached[b]) {
+            for &pid in &self.blocks[b].phis {
+                if let Op::Phi(inc) = &mut self.insts[pid as usize].op {
+                    for (_, from) in inc.iter_mut() {
+                        if *from == 0 {
+                            *from = old_entry;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.blocks[0].body.push(counts_inst);
+        let fty = self.func_ty(i32t, vec![i32t]);
+        self.ptr(fty);
+        let flat_fn = self.function(
+            "dx.op.flattenedThreadIdInGroup.i32",
+            fty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let op96 = self.i32(96);
+        let lane = self.call(0, flat_fn, vec![op96]);
+
+        let mut hoisted: HashSet<u32> = HashSet::new();
+        let mut old_entry_body: Vec<u32> = Vec::with_capacity(old_body.len());
+        for inst_id in old_body {
+            if inst_id == counts_inst || tid_insts.contains(&inst_id) {
+                continue;
+            }
+            let pure = self.class(&effects, inst_id) == opt::Effect::Pure;
+            let mut deps_ok = pure;
+            if deps_ok {
+                for_each_operand(&self.insts[inst_id as usize].op, |v| {
+                    if let V::Inst(dep) = v
+                        && (tid_insts.contains(&dep) || !hoisted.contains(&dep))
+                    {
+                        deps_ok = false;
+                    }
+                });
+            }
+            if deps_ok {
+                self.blocks[0].body.push(inst_id);
+                hoisted.insert(inst_id);
+            } else {
+                old_entry_body.push(inst_id);
+            }
+        }
+        self.blocks[old_entry].body = old_entry_body;
+        self.blocks[old_entry].term = old_term;
+
+        let loop_header = self.new_block();
+        let loop_latch = self.new_block();
+        let exit_block = self.new_block();
+
+        self.terminate(0, Term::Br(loop_header));
+
+        let iter = self.phi(loop_header, i32t);
+        let five = self.i32(5);
+        let base = self.bin(loop_header, Bin::Shl, iter, five);
+        let flat = self.bin(loop_header, Bin::Add, lane, base);
+        self.terminate(loop_header, Term::Br(old_entry));
+
+        let one = self.i32(1);
+        let next_iter = self.bin(loop_latch, Bin::Add, iter, one);
+        let limit = self.i32(passes);
+        let cont = self.cmp(loop_latch, pred::IULT, next_iter, limit);
+        self.terminate(loop_latch, Term::CondBr(cont, loop_header, exit_block));
+
+        self.terminate(exit_block, Term::Ret);
+
+        let zero = self.i32(0);
+        self.set_phi(iter, vec![(zero, 0), (next_iter, loop_latch)]);
+
+        for b in 1..old_n {
+            if !reached[b] {
+                self.blocks[b].phis.clear();
+                self.blocks[b].body.clear();
+                self.blocks[b].term = Some(Term::Ret);
+                continue;
+            }
+            self.blocks[b].body.retain(|id| !tid_insts.contains(id));
+        }
+        for b in (1..old_n)
+            .filter(|&b| reached[b])
+            .chain(std::iter::once(old_entry))
+        {
+            if matches!(self.blocks[b].term, Some(Term::Ret)) {
+                self.blocks[b].term = Some(Term::Br(loop_latch));
+            }
+            if let Some(Term::CondBr(ref mut c, _, _)) = self.blocks[b].term
+                && let V::Inst(id) = *c
+                && tid_insts.contains(&id)
+            {
+                *c = flat;
+            }
+            let ids: Vec<u32> = self.blocks[b]
+                .phis
+                .iter()
+                .chain(&self.blocks[b].body)
+                .copied()
+                .collect();
+            for id in ids {
+                map_operands(&mut self.insts[id as usize].op, |v| {
+                    if let V::Inst(orig) = *v
+                        && tid_insts.contains(&orig)
+                    {
+                        *v = flat;
+                    }
+                });
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mesh_rows_of_lane(&self, lane: i64) -> Vec<(i64, i64)> {
+        let mut vals: HashMap<u32, i64> = HashMap::new();
+        let get = |vals: &HashMap<u32, i64>, v: V| match v {
+            V::Inst(i) => vals.get(&i).copied().unwrap_or(0),
+            _ => self.int_value(v).unwrap_or(0),
+        };
+        let mut out = Vec::new();
+        let (mut b, mut prev) = (0usize, usize::MAX);
+        for _ in 0..100_000 {
+            let incoming: Vec<(u32, i64)> = self.blocks[b]
+                .phis
+                .iter()
+                .map(|&p| {
+                    let Op::Phi(inc) = &self.insts[p as usize].op else { unreachable!() };
+                    let v = inc.iter().find(|(_, from)| *from == prev).map(|&(v, _)| v);
+                    (p, v.map_or(0, |v| get(&vals, v)))
+                })
+                .collect();
+            vals.extend(incoming);
+            for &i in &self.blocks[b].body {
+                let x = match &self.insts[i as usize].op {
+                    Op::Bin(op, l, r) => {
+                        let (l, r) = (get(&vals, *l) as u32, get(&vals, *r) as u32);
+                        i64::from(match op {
+                            Bin::Add => l.wrapping_add(r),
+                            Bin::Sub => l.wrapping_sub(r),
+                            Bin::Mul => l.wrapping_mul(r),
+                            Bin::Shl => l.wrapping_shl(r),
+                            Bin::LShr => l.wrapping_shr(r),
+                            Bin::And => l & r,
+                            Bin::Or => l | r,
+                            Bin::Xor => l ^ r,
+                            _ => 0,
+                        })
+                    }
+                    Op::Cmp(p, l, r) => {
+                        let (l, r) = (get(&vals, *l) as u32, get(&vals, *r) as u32);
+                        i64::from(match *p {
+                            pred::EQ => l == r,
+                            pred::NE => l != r,
+                            pred::IUGT => l > r,
+                            pred::IUGE => l >= r,
+                            pred::IULT => l < r,
+                            pred::IULE => l <= r,
+                            pred::SGT => (l as i32) > (r as i32),
+                            pred::SGE => (l as i32) >= (r as i32),
+                            pred::SLT => (l as i32) < (r as i32),
+                            pred::SLE => (l as i32) <= (r as i32),
+                            _ => false,
+                        })
+                    }
+                    Op::Select(c, t, f) => get(&vals, if get(&vals, *c) != 0 { *t } else { *f }),
+                    Op::Cast(_, v) => get(&vals, *v),
+                    Op::Call(_, args) => match args.first().and_then(|&a| self.int_value(a)) {
+                        Some(95 | 96) => lane,
+                        Some(code @ 169) => {
+                            out.push((code, get(&vals, args[1])));
+                            0
+                        }
+                        Some(code @ 171) => {
+                            out.push((code, get(&vals, *args.last().unwrap())));
+                            0
+                        }
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                vals.insert(i, x);
+            }
+            prev = b;
+            b = match self.blocks[b].term {
+                Some(Term::Br(t)) => t,
+                Some(Term::CondBr(c, t, f)) => {
+                    if get(&vals, c) != 0 {
+                        t
+                    } else {
+                        f
+                    }
+                }
+                Some(Term::Ret) | None => return out,
+            };
+        }
+        panic!("lane {lane} did not return");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mesh_fold_summary(&self) -> (usize, usize, usize, usize) {
+        let reached = self.reached();
+        let mut counts_b0 = 0;
+        let mut counts_all = 0;
+        let mut flat_calls = 0;
+        let mut n_reached = 0;
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            n_reached += 1;
+            for &i in &blk.body {
+                let code = match &self.insts[i as usize].op {
+                    Op::Call(_, args) => args.first().and_then(|&a| self.int_value(a)),
+                    _ => None,
+                };
+                match code {
+                    Some(168) => {
+                        counts_all += 1;
+                        if b == 0 {
+                            counts_b0 += 1;
+                        }
+                    }
+                    Some(96) => flat_calls += 1,
+                    _ => {}
+                }
+            }
+        }
+        (counts_b0, counts_all, flat_calls, n_reached)
     }
 
     pub fn write(&self) -> Vec<u8> {
@@ -1595,5 +2103,50 @@ mod tests {
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+
+    #[test]
+    fn mod4_mask_tracks_even_and_zero_mod4_expressions() {
+        use std::collections::HashSet;
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let b = m.new_block();
+        let unk = m.phi(b, i32t);
+        let shift = m.phi(b, i32t);
+        let zero_mod4: HashSet<V> = [shift].into_iter().collect();
+
+        let k1 = m.i32(1);
+        let k2 = m.i32(2);
+        let k3 = m.i32(3);
+        let k4 = m.i32(4);
+
+        assert_eq!(m.mod4_mask(k3, &zero_mod4), 1 << 3);
+        assert_eq!(m.mod4_mask(shift, &zero_mod4), 0b0001);
+        assert_eq!(m.mod4_mask(unk, &zero_mod4), 0b1111);
+
+        let sh1 = m.bin(b, Bin::Shl, unk, k1);
+        assert_eq!(m.mod4_mask(sh1, &zero_mod4), 0b0101);
+        let plus4 = m.bin(b, Bin::Add, sh1, k4);
+        let biased = m.bin(b, Bin::Add, plus4, shift);
+        assert_eq!(m.mod4_mask(biased, &zero_mod4), 0b0101);
+        assert_eq!(m.mod4_mask(biased, &zero_mod4) & (1 << 3), 0);
+
+        let cond = m.cmp(b, pred::IULT, biased, shift);
+        let sel = m.select(b, cond, plus4, biased);
+        assert_eq!(m.mod4_mask(sel, &zero_mod4), 0b0101);
+
+        let odd = m.bin(b, Bin::Or, sh1, k1);
+        assert_eq!(m.mod4_mask(odd, &zero_mod4), 0b1010);
+        assert_ne!(m.mod4_mask(odd, &zero_mod4) & (1 << 3), 0);
+
+        let k31 = m.i32(31);
+        let masked1 = m.bin(b, Bin::And, k1, k31);
+        let sh1_masked = m.bin(b, Bin::Shl, unk, masked1);
+        assert_eq!(m.mod4_mask(sh1_masked, &zero_mod4), 0b0101);
+
+        let sh2 = m.bin(b, Bin::Shl, unk, k2);
+        assert_eq!(m.mod4_mask(sh2, &zero_mod4), 0b0001);
+        let mul2 = m.bin(b, Bin::Mul, unk, k2);
+        assert_eq!(m.mod4_mask(mul2, &zero_mod4), 0b0101);
     }
 }

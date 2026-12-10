@@ -203,6 +203,25 @@ fn parse_bool_switch(value: Option<&str>, default: bool) -> bool {
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_W32_BARRIER_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_IEEE_MUL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_IEEE_MUL` (opt-in `1`/`on`/`true`/`yes` on NVIDIA Wave32 hosts; default
+/// off to preserve exact D3D9 `0 * Inf = 0` legacy-mul semantics): when active,
+/// lowers `v_mul_legacy_f32`, `v_mad_legacy_f32`, and `v_mac_legacy_f32` directly
+/// to IEEE `Bin::Mul` / `dx.op.tertiary.f32(46)` (`FMad`).
+/// Gated on `host_nvidia() && host_uses_wave32()`, hashed via its effective
+/// activation bit in `shader_cache` and `pipeline::manifest`.
+pub fn ieee_mul() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_IEEE_MUL.get() {
+        return on;
+    }
+    if !host_nvidia() || !host_uses_wave32() {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_switch(std::env::var("LARP_IEEE_MUL").ok().as_deref(), false))
 }
 
 /// `LARP_W32_BARRIER_OPT` (default on on Wave32 hosts; `0`/`off`/`false`/`no`
@@ -288,7 +307,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+    parsed.map_or(bitcode::opt::DEFAULT_ALL, |n| n & bitcode::opt::ALL)
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -1416,5 +1435,6 @@ mod w32_switch_tests {
         // Raw env var must not be hashed unconditionally via crate::SWITCHES;
         // shader_cache::build and pipeline::manifest hash the effective w32_barrier_opt() bit instead.
         assert!(!crate::SWITCHES.contains(&"LARP_W32_BARRIER_OPT"));
+        assert!(!crate::SWITCHES.contains(&"LARP_IEEE_MUL"));
     }
 }

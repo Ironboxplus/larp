@@ -106,11 +106,11 @@ static Buffer<float4> open_tbuf_f(uint base, uint off) {
 }
 
 static Texture2D<float4> open_bindless_2d(uint slot) {
-    return ResourceDescriptorHeap[min(slot, TITLE_LIMIT)];
+    return ResourceDescriptorHeap[NonUniformResourceIndex(min(slot, TITLE_LIMIT))];
 }
 
 static TextureCube<float4> open_bindless_cube(uint slot) {
-    return ResourceDescriptorHeap[min(slot, TITLE_LIMIT)];
+    return ResourceDescriptorHeap[NonUniformResourceIndex(min(slot, TITLE_LIMIT))];
 }
 
 static float mul_zs(float a, float b) {
