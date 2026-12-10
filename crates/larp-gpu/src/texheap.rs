@@ -295,7 +295,6 @@ pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64) -> bool {
 
 /// [`compaction_wanted`]'s free space, in heaps.
 const COMPACT_SLACK_BLOCKS: u64 = 3;
-
 #[cfg(test)]
 mod tests {
     use super::*;

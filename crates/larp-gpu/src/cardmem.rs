@@ -116,10 +116,10 @@ pub(crate) struct Figures {
 }
 
 impl Figures {
-    /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// What the layer aims to stay under: the budget less a thirty-second
+    /// of it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -141,8 +141,11 @@ impl Figures {
     }
 }
 
-/// The least margin between the budget and the target.
-const MARGIN_LEAST: u64 = 256 << 20;
+/// The least margin between the budget and the target. (A sixteenth of the
+/// budget, at least 256 MB, held a 6 GB card at 4.7-4.8 GB of a budget of
+/// 5226 MB that never moved, with streamed textures thinned for want of
+/// room.)
+const MARGIN_LEAST: u64 = 160 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
@@ -536,14 +539,11 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 /// title's resources share pages (`crate::poolheap`): on a card whose
 /// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
 /// so a card with room keeps a host copy of its own for each resource.
-/// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
+/// `LARP_ALIAS_SHARE=1` or `0` (also `true`/`on`/`yes` or `false`/`off`/`no`)
+/// says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        });
+        std::sync::LazyLock::new(|| parse_alias_share_override(std::env::var_os("LARP_ALIAS_SHARE").as_deref()));
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -551,6 +551,17 @@ pub(crate) fn share_pool() -> bool {
         Some(&share) => share,
         None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
     })
+}
+
+/// Parses `LARP_ALIAS_SHARE` using the shared switch words (case-insensitive,
+/// surrounding whitespace ignored). Blank or unrecognised values return `None`
+/// so the automatic `< 10 GiB` budget rule applies.
+fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
+    match larp_core::switch::word_in("LARP_ALIAS_SHARE", value, &["1", "true", "on", "yes", "0", "false", "off", "no"]) {
+        Some("1" | "true" | "on" | "yes") => Some(true),
+        Some("0" | "false" | "off" | "no") => Some(false),
+        _ => None,
+    }
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -645,6 +656,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+
     use super::*;
 
     #[test]
@@ -652,19 +665,33 @@ mod tests {
         // 8 GB laptop GPU (typical Windows DXGI budget ~7,188 MiB).
         let gpu_8gb = Figures { budget: 7188 << 20, system: 7188 << 20, used: 6072 << 20 };
         assert_eq!(gpu_8gb.place_limit() + gpu_8gb.reserve(), gpu_8gb.target());
-        // Old 80% floor (5,750 MiB) stranded 540+ MiB under `target - reserve` (6,290 MiB).
+        // Old 80% floor (5,750 MiB) stranded 540+ MiB under `target - reserve`.
         assert!(gpu_8gb.place_limit() > gpu_8gb.budget / 10 * 8);
         assert!(gpu_8gb.used < gpu_8gb.place_limit());
         assert!(gpu_8gb.place_limit() < gpu_8gb.target());
 
-        // 16 GB GPU (~14,800 MiB budget) still reserves >= 1.8 GiB for textures and targets.
+        // 16 GB GPU (~14,800 MiB budget) still reserves >= 1.35 GiB (1/32 margin + 1/16 reserve)
+        // for textures and targets.
         let gpu_16gb = Figures { budget: 14_800 << 20, system: 14_800 << 20, used: 0 };
         assert_eq!(gpu_16gb.place_limit() + gpu_16gb.reserve(), gpu_16gb.target());
-        assert!(gpu_16gb.budget - gpu_16gb.place_limit() >= 1800 << 20);
+        assert!(gpu_16gb.budget - gpu_16gb.place_limit() >= 1350 << 20);
 
         // Zero or tiny budget never underflows.
         let tiny = Figures { budget: 128 << 20, system: 128 << 20, used: 0 };
         assert_eq!(tiny.place_limit(), 0);
+    }
+
+    #[test]
+    fn alias_share_override_accepts_switch_words_and_whitespace() {
+        for on in ["1", "true", "TRUE", "on", " yes ", " 1 "] {
+            assert_eq!(parse_alias_share_override(Some(OsStr::new(on))), Some(true), "{on:?}");
+        }
+        for off in ["0", "false", "FALSE", "off", " no ", " 0 "] {
+            assert_eq!(parse_alias_share_override(Some(OsStr::new(off))), Some(false), "{off:?}");
+        }
+        for auto in [None, Some(""), Some("   "), Some("auto"), Some("maybe")] {
+            assert_eq!(parse_alias_share_override(auto.map(OsStr::new)), None, "{auto:?}");
+        }
     }
 
     const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };
@@ -712,6 +739,17 @@ mod tests {
         // The card past its target presses as refusals do.
         let mut q = Pressure::default();
         assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
+    }
+
+    #[test]
+    fn a_small_cards_target_leaves_a_thirty_second_of_its_budget() {
+        let f = |budget: u64| Figures { budget, system: budget, used: 0 };
+        // A 6 GB laptop's budget: 5226 MB, the target 163 MB under it.
+        assert_eq!(f(5226 << 20).target() >> 20, 5226 - 5226 / 32 - 1);
+        // A small budget keeps the least margin.
+        assert_eq!(f(4096 << 20).target(), (4096 - 160) << 20);
+        // A large one a thirty-second.
+        assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
     }
 
     #[test]

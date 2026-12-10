@@ -1181,7 +1181,6 @@ pub(crate) fn elastic_tick(card: u64, target: u64) -> Option<u64> {
     drop(l);
     Some(next)
 }
-
 /// The shortest time between two INFO lines of refused hand-outs.
 const REFUSALS_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 

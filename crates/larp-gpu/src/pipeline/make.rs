@@ -69,6 +69,10 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// Marked as belonging to the hot optimization tier (compute, drawn history,
+    /// quad mask, world-load, or explicitly prewarmed in `listed()`). Independent
+    /// of PSO memory residency (`LARP_PRELOAD=1` or VRAM retention pauses).
+    hot_tier: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -105,6 +109,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            hot_tier: AtomicBool::new(false),
             base: None,
         }
     }
@@ -126,6 +131,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            hot_tier: AtomicBool::new(true),
             base: Some(base.clone()),
         }
     }
@@ -195,7 +201,12 @@ impl Pending {
         let always_keep = compute || keep_graphics_pipelines();
         let guarded = keep_drawn || keep_quad || world;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, paused);
-        let is_hot_tier = always_keep || keep_drawn || keep_quad || world;
+        let is_hot_tier = always_keep
+            || self.hot_tier.load(Ordering::Relaxed)
+            || self.base.is_some()
+            || self.world.load(Ordering::Relaxed)
+            || self.asked.load(Ordering::Relaxed) != u64::MAX
+            || (!compute && drawn_before(&self.key));
         if is_hot_tier {
             super::incremental::mark_hot_shaders(&self.shaders);
         }
@@ -1627,6 +1638,7 @@ fn listed() {
                 || with_variant.contains(p.key())
                 || drawn_set.as_ref().is_none_or(|d| d.contains(p.key()));
             if is_hot {
+                p.hot_tier.store(true, Ordering::Relaxed);
                 super::incremental::mark_hot_shaders(&p.shaders);
                 queue(&p);
                 queued += 1;
