@@ -9634,9 +9634,12 @@ mod tests {
         let op_ann = m.i32(216);
         let op_load = m.i32(139);
         let props = m.aggregate(props_ty, &[c11, c0]);
-        let h_raw = m.call(b, f_bind, vec![op_bind, bind_srv, slot, m.bool(false)]);
+        let b_false = m.bool(false);
+        let undef = m.undef(i32t);
+        let mask1 = m.i8(1);
+        let h_raw = m.call(b, f_bind, vec![op_bind, bind_srv, slot, b_false]);
         let h_srv = m.call(b, f_ann, vec![op_ann, h_raw, props]);
-        let loaded = m.call(b, f_load, vec![op_load, h_srv, c0, m.undef(i32t), m.i8(1), c4]);
+        let loaded = m.call(b, f_load, vec![op_load, h_srv, c0, undef, mask1, c4]);
         let raw_f = m.extract(b, loaded, 0);
         let entry = m.cast(b, Cast::Bitcast, raw_f, i32t);
         let shl = m.bin(b, Bin::Shl, entry, c4);
