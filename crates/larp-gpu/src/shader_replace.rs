@@ -947,6 +947,9 @@ fn fnv1(bytes: &[u8]) -> u64 {
 /// declares must be declared at the same place; why not otherwise.
 fn with_views(host: &HostShader, views: &[View], bindings: &[Binding]) -> Result<HostShader, String> {
     let mut with = host.clone();
+    // Replacement HLSL shaders always receive stripped `t252` words and read
+    // `t253` (`SLOT_SHIFTS`), never packed shifts from `t252` bits 28..29.
+    with.packed_shifts = false;
     // Translated pure-table shaders decode raw-view shifts from `t252` bits
     // 28..29 and omit `SLOT_SHIFTS` (`t253`) from `root_srvs`. Replacement
     // HLSL shaders receive stripped `t252` words and still read `t253`, which
@@ -1361,6 +1364,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         direct_constants: Vec::new(),
+        packed_shifts: false,
     };
     for p in &native.layout {
         match p.root {

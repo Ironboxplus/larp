@@ -337,6 +337,7 @@ mod tests {
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
                 direct_constants: l.direct_constants,
+                packed_shifts: true,
             }
         }
 

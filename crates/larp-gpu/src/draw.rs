@@ -6566,7 +6566,8 @@ impl State {
                 })
                 .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
                 .collect();
-            let strip_shifts = t.replaced && has_packed_shift(&built.words);
+            let needs_unpacked = t.replaced || !t.host.packed_shifts;
+            let strip_shifts = needs_unpacked && has_packed_shift(&built.words);
             if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -6611,7 +6612,7 @@ impl State {
                         *w = word;
                     }
                 }
-                if t.replaced {
+                if needs_unpacked {
                     strip_table_words_shifts(&mut words[start..]);
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });

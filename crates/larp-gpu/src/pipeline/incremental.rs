@@ -90,10 +90,23 @@ const ALL_CAPABILITY_BITS: u64 = !0xFu64;
 
 /// Per-feature compiler pass version table.
 ///
-/// Every entry starts at `0` (frozen `f74d75bc` baseline). Future compiler
+/// Every entry starts at `0` (frozen `f74d75bc` baseline). Compiler
 /// optimizations bump ONLY the specific feature bit(s) they modify; shaders
-/// without those feature bits set are never invalidated.
-pub(crate) const PASS_VERSION: [u16; 64] = [0; 64];
+/// without those feature bits set are never invalidated (VS/PS remain at `0`
+/// and reuse 100% of cached DXILs/PSOs via `HostShader::packed_shifts` ABI
+/// coexistence).
+pub(crate) const PASS_VERSION: [u16; 64] = {
+    let mut v = [0u16; 64];
+    // Wave 2 compute pass: moving white water fix (`DEFAULT_ALL` disables
+    // LICM/HOIST/MASKED_SELECT/BARRIERS, drops 4d63a161 compare fold, reverts
+    // Round 2/3 FP16) + FFMA + t252 packed shifts + Ubfe/Ibfe + cold fault-ring
+    // URem hoisting (also covers 100% of RQ and MEM_VM shaders).
+    v[2] = 1; // FEAT_STAGE_COMPUTE
+    // Wave 2 mesh pass: 1-Wave32 mesh folding + FFMA + t252 packed shifts +
+    // DEFAULT_ALL (only drawn-pipelines.txt mesh PSOs prewarm in Hot mode).
+    v[3] = 1; // FEAT_STAGE_MESH
+    v
+};
 
 // --- Fine-grained root-signature feature bitmask (`u32`) ---
 #[allow(dead_code)]
@@ -613,7 +626,7 @@ pub(crate) static EARLY_CUTOFF_HITS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static DIRTY_PIPELINES: AtomicU64 = AtomicU64::new(0);
 
 /// Exact `larp_shader::emit::bitcode::opt::ALL` mask (`0x1FFF`) at `f74d75bc`.
-const BASELINE_SHADER_OPT: u32 = 0x1FFF;
+pub(super) const BASELINE_SHADER_OPT: u32 = 0x1FFF;
 
 /// Checks whether the current host's translation settings match the verified
 /// `f74d75bc` RTX 4060 baseline profile (so `BASELINE_F74D75BC_BUILD` is 100%
@@ -624,6 +637,7 @@ pub(crate) fn matches_f74d75bc_host_profile_with(
     view_title_limit: u32,
     wave32: bool,
     w32_opt: bool,
+    ieee_mul: bool,
     host_float_bits: u32,
     host_nvidia: bool,
     host_native_f16: bool,
@@ -633,16 +647,18 @@ pub(crate) fn matches_f74d75bc_host_profile_with(
 ) -> bool {
     const EXPECTED_VIEWS: u32 = 1_000_000;
     const EXPECTED_TITLE_LIMIT: u32 = EXPECTED_VIEWS - (2 + (1 << 17) + (1 << 18));
+    let default_opt = shader_opt == BASELINE_SHADER_OPT || shader_opt == larp_shader::emit::DEFAULT_SHADER_OPT;
     if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT
         || view_heap_limit != EXPECTED_VIEWS - 1
         || view_title_limit != EXPECTED_TITLE_LIMIT
         || !wave32
         || !w32_opt
+        || ieee_mul
         || host_float_bits != 7
         || !host_nvidia
         || !host_native_f16
         || !host_hw_f16_rtz
-        || shader_opt != BASELINE_SHADER_OPT
+        || !default_opt
     {
         return false;
     }
@@ -662,6 +678,7 @@ fn matches_f74d75bc_host_profile() -> bool {
         larp_shader::emit::view_title_limit(),
         larp_shader::emit::host_uses_wave32(),
         larp_shader::emit::w32_barrier_opt(),
+        larp_shader::emit::ieee_mul(),
         larp_shader::emit::host_float_bits(),
         larp_shader::emit::host_nvidia(),
         larp_shader::emit::host_uses_native_f16(),
@@ -1280,11 +1297,26 @@ mod tests {
             title_limit,
             true,
             true,
+            false,
             7,
             true,
             true,
             true,
             BASELINE_SHADER_OPT,
+            |_| None,
+        ));
+        assert!(matches_f74d75bc_host_profile_with(
+            larp_shader::emit::DEFAULT_LOOP_LIMIT,
+            999_999,
+            title_limit,
+            true,
+            true,
+            false,
+            7,
+            true,
+            true,
+            true,
+            larp_shader::emit::DEFAULT_SHADER_OPT,
             |_| None,
         ));
         assert!(!matches_f74d75bc_host_profile_with(
@@ -1293,6 +1325,21 @@ mod tests {
             title_limit,
             true,
             true,
+            true, // LARP_IEEE_MUL=1!
+            7,
+            true,
+            true,
+            true,
+            larp_shader::emit::DEFAULT_SHADER_OPT,
+            |_| None,
+        ));
+        assert!(!matches_f74d75bc_host_profile_with(
+            larp_shader::emit::DEFAULT_LOOP_LIMIT,
+            999_999,
+            title_limit,
+            true,
+            true,
+            false,
             0, // LARP_HOST_FLOAT=0!
             true,
             true,
@@ -1306,6 +1353,7 @@ mod tests {
             title_limit,
             true,
             true,
+            false,
             7,
             true,
             true,

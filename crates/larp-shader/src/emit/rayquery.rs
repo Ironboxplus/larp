@@ -674,6 +674,7 @@ mod tests {
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
             direct_constants: Vec::new(),
+            packed_shifts: false,
         };
         (host, ops)
     }

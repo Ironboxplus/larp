@@ -376,6 +376,11 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // Optional trailing ABI marker: omitted when `packed_shifts == false` so
+    // legacy `VSH1` entries on disk decode identically without recompilation.
+    if s.packed_shifts {
+        out.push(1);
+    }
     out
 }
 
@@ -472,7 +477,12 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             end: r.word().filter(|end| (1..=1 << 16).contains(end))?,
         });
     }
-    r.0.is_empty().then_some(HostShader {
+    let packed_shifts = match r.0 {
+        [] => false,
+        [1] => true,
+        _ => return None,
+    };
+    Some(HostShader {
         stage,
         dxil,
         user_data,
@@ -488,6 +498,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         constant_reads,
         slot_views,
         direct_constants,
+        packed_shifts,
     })
 }
 
@@ -511,6 +522,30 @@ fn direct_constants_read_back_as_written() {
     assert_eq!(decode(&encode(&other)), None);
     s.direct_constants.clear();
     assert_ne!(encode(&s), bytes);
+}
+
+#[test]
+fn packed_shifts_backward_compatible_with_legacy_vsh1() {
+    let mut legacy = larp_shader::emit::host::stub_ps();
+    assert!(!legacy.packed_shifts);
+    let legacy_bytes = encode(&legacy);
+    assert_eq!(decode(&legacy_bytes), Some(legacy.clone()));
+
+    let mut packed = legacy.clone();
+    packed.packed_shifts = true;
+    let packed_bytes = encode(&packed);
+    assert_eq!(packed_bytes.len(), legacy_bytes.len() + 1);
+    assert_eq!(packed_bytes.last(), Some(&1));
+    assert_eq!(decode(&packed_bytes), Some(packed));
+
+    let mut corrupt = legacy_bytes.clone();
+    corrupt.push(2);
+    assert_eq!(decode(&corrupt), None);
+    corrupt[legacy_bytes.len()] = 1;
+    corrupt.push(0);
+    assert_eq!(decode(&corrupt), None);
+    legacy.packed_shifts = false;
+    assert_eq!(decode(&legacy_bytes), Some(legacy));
 }
 
 #[cfg(test)]
@@ -588,6 +623,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
             direct_constants: Vec::new(),
+            packed_shifts: false,
         }
     };
 

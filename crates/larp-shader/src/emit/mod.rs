@@ -269,6 +269,9 @@ pub fn w32_barrier_opt() -> bool {
 ///   1024 eliminates or narrows provably redundant `v_mul_legacy_f32`
 ///   zero-guards.
 ///
+/// Default bitmask of optimization passes run when `LARP_SHADER_OPT` is unset.
+pub const DEFAULT_SHADER_OPT: u32 = bitcode::opt::DEFAULT_ALL;
+
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
@@ -396,6 +399,11 @@ pub struct HostShader {
     /// The tables' constant views the program reads through a root SRV of
     /// their own ([`SLOT_DIRECT_BASE`]), not through the lists.
     pub direct_constants: Vec<DirectConstant>,
+    /// Whether this shader's DXIL unpacks raw-view shifts from `t252` bits
+    /// 28..29 and masks slots with `& 0x0FFF_FFFF` (false for legacy cached
+    /// translations predating `t252` shift packing and for HLSL replacements,
+    /// allowing old and new translations to coexist with zero cascade recompile).
+    pub packed_shifts: bool,
 }
 
 /// A table's constant view the shader reads only at offsets fixed in its
@@ -547,6 +555,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         slot_views: Vec::new(),
         direct_constants: Vec::new(),
         lds_meetings: [0; 2],
+        packed_shifts: false,
     })
 }
 
@@ -1244,6 +1253,7 @@ fn emit_program(
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
         direct_constants: l.direct_constants,
+        packed_shifts: true,
     };
     Ok((shader, wave_size))
 }

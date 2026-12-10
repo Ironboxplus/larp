@@ -590,15 +590,27 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&[
         u8::from(larp_shader::emit::host_uses_wave32()),
         u8::from(larp_shader::emit::w32_barrier_opt()),
-        u8::from(larp_shader::emit::ieee_mul()),
     ]);
+    // Keep default `LARP_IEEE_MUL=0` byte-identical to the `1113b6e3`/`f74d75bc`
+    // incremental baseline `env_identity`; only diverge when explicitly opted in.
+    if larp_shader::emit::ieee_mul() {
+        hash.update(b"ieee_mul=1");
+    }
     // `LARP_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
     // under another mode must not be reused.
     hash.update(&float_bits.to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&[u8::from(larp_shader::emit::host_uses_native_f16())]);
     hash.update(&[u8::from(larp_shader::emit::host_uses_hw_f16_rtz())]);
-    hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+    // Compiler-default pass changes are tracked fine-grained via `PASS_VERSION`
+    // in `incremental.rs`, not via `env_identity` cascade invalidation. Only
+    // hash `shader_opt()` when `LARP_SHADER_OPT` is explicitly overridden.
+    let shader_opt_env = if std::env::var_os("LARP_SHADER_OPT").is_some() {
+        larp_shader::emit::shader_opt()
+    } else {
+        super::incremental::BASELINE_SHADER_OPT
+    };
+    hash.update(&shader_opt_env.to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
         hash.update(&(name.len() as u64).to_le_bytes());
