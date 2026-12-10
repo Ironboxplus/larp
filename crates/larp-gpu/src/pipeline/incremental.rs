@@ -147,7 +147,7 @@ pub(crate) const HOT_PASS_VERSION: [u16; 64] = {
     v[0] = 1; // FEAT_STAGE_VERTEX
     v[1] = 1; // FEAT_STAGE_PIXEL
     v[2] = 1; // FEAT_STAGE_COMPUTE
-    v[3] = 1; // FEAT_STAGE_MESH
+    v[3] = 2; // FEAT_STAGE_MESH (v2: 1-Wave32 fold with loop-limit abort_block + intra-wave32 ops)
     v
 };
 
@@ -431,7 +431,7 @@ pub(crate) fn classify_programs_static(programs: &[NativeProgram], quad_masked: 
             f |= FEAT_USED_TABLE_LOADS;
         }
         let mut prog_uses_lds = false;
-        let mut prog_uses_sync = false;
+        let mut prog_uses_lane_sync = false;
         match decode(&prog.code) {
             Ok(insts) => {
                 for inst in &insts {
@@ -455,15 +455,14 @@ pub(crate) fn classify_programs_static(programs: &[NativeProgram], quad_masked: 
                         {
                             f |= FEAT_USED_MESH_ALLOC_REQ;
                         }
-                        if name == "s_barrier"
-                            || name.starts_with("v_readlane")
+                        if name.starts_with("v_readlane")
                             || name.starts_with("v_writelane")
                             || name.starts_with("v_permlane")
                             || name.starts_with("ds_swizzle")
                             || name.starts_with("ds_bpermute")
                             || name.starts_with("ds_permute")
                         {
-                            prog_uses_sync = true;
+                            prog_uses_lane_sync = true;
                         }
                         if name == "s_branch" || name.starts_with("s_cbranch") {
                             if name.starts_with("s_cbranch") {
@@ -508,7 +507,7 @@ pub(crate) fn classify_programs_static(programs: &[NativeProgram], quad_masked: 
                     && ms.threads <= 128
                     && ms.threads % 32 == 0
                     && !prog_uses_lds
-                    && !prog_uses_sync
+                    && !prog_uses_lane_sync
                 {
                     f |= FEAT_USED_MESH_FOLDABLE;
                 }

@@ -4679,6 +4679,7 @@ impl<'a> Lower<'a> {
             );
             (lshr5, entry_lshr, offs)
         };
+        self.s.abort_block = self.abort;
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()

@@ -1122,7 +1122,13 @@ impl Module {
     /// (`passes in 2..=4`) into a single 32-lane warp (`[32, 1, 1]`) executing `passes`
     /// iterations (`flat = lane + iter * 32`), hoisting `setMeshOutputCounts`, `lane`, and
     /// loop-invariant pure setup/handles out of the loop into block `0`.
-    pub(crate) fn fold_mesh_wave32(&mut self, passes: u32, i32t: Ty) -> bool {
+    ///
+    /// When `abort_block` names `lower.rs`'s empty loop-limit runaway exit (`Term::Ret`), it is
+    /// excluded from `normal_ret_count` and left as `Term::Ret` (not rewritten to `loop_latch`)
+    /// so runaway lanes exit cleanly without cross-iteration warp mixing while single-exit mesh
+    /// shaders with loops and intra-wave32 ops (`waveReadLaneFirst`, `waveActiveBallot`,
+    /// `waveActiveOp`, etc.) fold cleanly to 1 warp.
+    pub(crate) fn fold_mesh_wave32(&mut self, passes: u32, i32t: Ty, abort_block: Option<usize>) -> bool {
         use std::collections::HashSet;
 
         if !(2..=4).contains(&passes) || self.blocks.is_empty() {
@@ -1143,16 +1149,26 @@ impl Module {
                 return false;
             }
         }
+        // Validate optional synthetic loop-limit abort block: must be a reached,
+        // non-entry, empty `Term::Ret` block so keeping it as `Term::Ret` is exact.
+        let abort = abort_block.filter(|&a| {
+            a != 0
+                && a < old_n
+                && reached[a]
+                && self.blocks[a].phis.is_empty()
+                && self.blocks[a].body.is_empty()
+                && matches!(self.blocks[a].term, Some(Term::Ret))
+        });
 
         let effects = self.effects();
         let mut counts_inst: Option<u32> = None;
         let mut tid_insts: HashSet<u32> = HashSet::new();
-        let mut ret_count = 0usize;
-        let mut reads_first_lane = false;
+        let mut normal_ret_count = 0usize;
+        let mut uses_wave_op = false;
 
         for b in (0..old_n).filter(|&b| reached[b]) {
-            if matches!(self.blocks[b].term, Some(Term::Ret)) {
-                ret_count += 1;
+            if matches!(self.blocks[b].term, Some(Term::Ret)) && Some(b) != abort {
+                normal_ret_count += 1;
             }
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 match &self.insts[i as usize].op {
@@ -1172,13 +1188,17 @@ impl Module {
                         {
                             return false;
                         }
-                        // Disallow all quad ops and any wave op other than waveReadLaneFirst (118).
-                        if short.starts_with("quad")
-                            || (short.starts_with("wave") && code != Some(118))
-                        {
+                        // Disallow all quad ops and any non-intra-wave32 wave intrinsic.
+                        // On a Wave32 host, pass `iter` executes the exact same 32 lanes
+                        // (`iter * 32 .. iter * 32 + 31`) as wave `iter` of the unfolded
+                        // `[32 * passes, 1, 1]` group, so intra-wave32 intrinsics (110..=121,
+                        // 134, 135) are bit-identical when `normal_ret_count == 1`.
+                        let is_wave = short.starts_with("wave");
+                        let allowed_wave = matches!(code, Some(110..=121 | 134 | 135));
+                        if short.starts_with("quad") || (is_wave && !allowed_wave) {
                             return false;
                         }
-                        reads_first_lane |= code == Some(118);
+                        uses_wave_op |= is_wave;
                         // Strict Effect::Writes whitelist: only standard mesh output intrinsics.
                         if self.class(&effects, i) == opt::Effect::Writes {
                             let allowed_mesh_write = code == Some(168)
@@ -1222,10 +1242,10 @@ impl Module {
         let Some(counts_inst) = counts_inst else {
             return false;
         };
-        if ret_count == 0 || tid_insts.is_empty() {
+        if normal_ret_count == 0 || tid_insts.is_empty() {
             return false;
         }
-        if reads_first_lane && ret_count > 1 {
+        if uses_wave_op && normal_ret_count > 1 {
             return false;
         }
 
@@ -1264,7 +1284,11 @@ impl Module {
             if inst_id == counts_inst || tid_insts.contains(&inst_id) {
                 continue;
             }
-            let pure = self.class(&effects, inst_id) == opt::Effect::Pure;
+            let is_wave = matches!(
+                &self.insts[inst_id as usize].op,
+                Op::Call(f, _) if self.funcs[*f as usize].name.starts_with("dx.op.wave")
+            );
+            let pure = !is_wave && self.class(&effects, inst_id) == opt::Effect::Pure;
             let mut deps_ok = pure;
             if deps_ok {
                 for_each_operand(&self.insts[inst_id as usize].op, |v| {
@@ -1321,7 +1345,7 @@ impl Module {
             .filter(|&b| reached[b])
             .chain(std::iter::once(old_entry))
         {
-            if matches!(self.blocks[b].term, Some(Term::Ret)) {
+            if matches!(self.blocks[b].term, Some(Term::Ret)) && Some(b) != abort {
                 self.blocks[b].term = Some(Term::Br(loop_latch));
             }
             if let Some(Term::CondBr(ref mut c, _, _)) = self.blocks[b].term

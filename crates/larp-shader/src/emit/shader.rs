@@ -415,6 +415,9 @@ pub(crate) struct Shader {
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
+    /// Optional synthetic loop-limit runaway `Term::Ret` block (`lower.rs::abort_block`),
+    /// preserved as `Term::Ret` when `try_fold_mesh_wave32` folds a mesh shader.
+    pub abort_block: Option<usize>,
     main: V,
     pub entry: usize,
 }
@@ -501,6 +504,7 @@ impl Shader {
             wave_size: None,
             lds_dwords: 0,
             lds: None,
+            abort_block: None,
             main,
             entry,
         }
@@ -904,7 +908,7 @@ impl Shader {
             return false;
         }
         let passes = threads / 32;
-        if self.m.fold_mesh_wave32(passes, self.t.i32) {
+        if self.m.fold_mesh_wave32(passes, self.t.i32, self.abort_block) {
             self.threads = Some([32, 1, 1]);
             #[cfg(test)]
             MESH_FOLDS.set(MESH_FOLDS.get() + 1);
@@ -1715,5 +1719,83 @@ mod mesh_fold_tests {
             assert!(!bad.try_fold_mesh_wave32(), "{label} mesh must NEVER fold to LS=32");
             assert_eq!(bad.threads, Some([128, 1, 1]), "{label} must preserve threads=[128,1,1]");
         }
+
+        // 3. Single normal exit + synthetic loop-limit `abort_block` + intra-wave32 ops
+        // (`waveReadLaneFirst`, `waveActiveBallot`, `waveActiveOp`): MUST fold cleanly,
+        // keep `abort_block` as `Term::Ret`, never hoist wave ops into block 0, and pass DXIL validation.
+        let mut with_abort_and_waves = make_mesh(1, false, false, false, false);
+        {
+            use super::super::bitcode::{Bin, pred};
+            with_abort_and_waves.flags |= flags::WAVE_OPS;
+            let entry = with_abort_and_waves.entry;
+            let i32t = with_abort_and_waves.t.i32;
+            let tid = with_abort_and_waves.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            let _first = with_abort_and_waves.op(entry, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[tid]);
+            let k128 = with_abort_and_waves.m.i32(128);
+            let lt = with_abort_and_waves.m.cmp(entry, pred::IULT, tid, k128);
+            let four = with_abort_and_waves.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let _ballot = with_abort_and_waves.op(entry, "waveActiveBallot", Attr::NoUnwind, four, 116, &[lt]);
+            let k0 = with_abort_and_waves.m.i8(0);
+            let k1 = with_abort_and_waves.m.i8(1);
+            let _sum = with_abort_and_waves.op(entry, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[tid, k0, k1]);
+
+            let loop_hdr = with_abort_and_waves.m.new_block();
+            let normal_exit = with_abort_and_waves.m.new_block();
+            let abort_blk = with_abort_and_waves.m.new_block();
+            with_abort_and_waves.abort_block = Some(abort_blk);
+
+            with_abort_and_waves.m.terminate(entry, Term::Br(loop_hdr));
+            let cnt = with_abort_and_waves.m.phi(loop_hdr, i32t);
+            let one = with_abort_and_waves.m.i32(1);
+            let next = with_abort_and_waves.m.bin(loop_hdr, Bin::Add, cnt, one);
+            let lim = with_abort_and_waves.m.i32(256);
+            let over = with_abort_and_waves.m.cmp(loop_hdr, pred::IUGE, next, lim);
+            let check = with_abort_and_waves.m.new_block();
+            with_abort_and_waves.m.terminate(loop_hdr, Term::CondBr(over, abort_blk, check));
+            let done_lim = with_abort_and_waves.m.i32(4);
+            let done = with_abort_and_waves.m.cmp(check, pred::IUGE, next, done_lim);
+            with_abort_and_waves.m.terminate(check, Term::CondBr(done, normal_exit, loop_hdr));
+            let zero = with_abort_and_waves.m.i32(0);
+            with_abort_and_waves.m.set_phi(cnt, vec![(zero, entry), (next, check)]);
+            with_abort_and_waves.m.terminate(normal_exit, Term::Ret);
+            with_abort_and_waves.m.terminate(abort_blk, Term::Ret);
+        }
+        let abort_id = with_abort_and_waves.abort_block.unwrap();
+        assert!(
+            with_abort_and_waves.try_fold_mesh_wave32(),
+            "loop-limit abort_block + intra-wave32 ops must fold to [32,1,1]"
+        );
+        assert_eq!(with_abort_and_waves.threads, Some([32, 1, 1]));
+        assert!(
+            matches!(with_abort_and_waves.m.term(abort_id), Some(Term::Ret)),
+            "abort_block must stay Term::Ret (never loop to loop_latch)"
+        );
+        let (vertices, primitives) = rows_written(&with_abort_and_waves);
+        let all: Vec<i64> = (0..128).collect();
+        assert_eq!(vertices, all);
+        assert_eq!(primitives, all);
+        validate(with_abort_and_waves.finish(), "folded_with_abort_and_waves");
+
+        // 4. Divergent early return + waveActiveBallot (without abort_block) must STILL refuse.
+        let mut refused_ballot = make_mesh(1, false, false, false, false);
+        {
+            use super::super::bitcode::pred;
+            let entry = refused_ballot.entry;
+            let i32t = refused_ballot.t.i32;
+            let tid = refused_ballot.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            let k64 = refused_ballot.m.i32(64);
+            let low = refused_ballot.m.cmp(entry, pred::IULT, tid, k64);
+            let four = refused_ballot.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let _ = refused_ballot.op(entry, "waveActiveBallot", Attr::NoUnwind, four, 116, &[low]);
+            let early = refused_ballot.m.new_block();
+            let rest = refused_ballot.m.new_block();
+            refused_ballot.m.terminate(entry, Term::CondBr(low, early, rest));
+            refused_ballot.m.terminate(early, Term::Ret);
+            refused_ballot.m.terminate(rest, Term::Ret);
+        }
+        assert!(
+            !refused_ballot.try_fold_mesh_wave32(),
+            "divergent early return + waveActiveBallot must still refuse fold"
+        );
     }
 }
