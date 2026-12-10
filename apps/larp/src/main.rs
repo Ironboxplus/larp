@@ -165,6 +165,14 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
+    /// Incrementally precompile cached hot (or all) shaders & D3D12 pipelines
+    /// directly from `LARP_CACHE_DIR` without launching the title executable.
+    Prewarm {
+        /// Also prewarm cold pipelines (equivalent to `LARP_PREWARM_MODE=all`).
+        /// Defaults to hot-only (`drawn-pipelines.txt`, `quad-pipelines.txt`, compute).
+        #[arg(long)]
+        all: bool,
+    },
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
@@ -311,6 +319,25 @@ fn main() -> Result<()> {
                 card_budget,
                 &title_args,
             )
+        }
+        Command::Prewarm { all } => {
+            header::print(if all { "prewarm --all" } else { "prewarm" });
+            #[cfg(windows)]
+            {
+                let own = nvprofile::own_path();
+                let _ = nvprofile::startup_heap(own);
+            }
+            let cfg = larp_core::Config::load()?;
+            let pipelines = match std::env::var_os("LARP_PIPELINE_CACHE_DIR") {
+                Some(dir) if !dir.is_empty() => larp_core::config::cache_dir_at(&PathBuf::from(dir))?,
+                _ => cfg.cache_subdir("pipelines")?,
+            };
+            larp_hle::modules::d3d12x::configure_graphics_pipeline_residency(false);
+            larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines);
+            larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+            let made = larp_hle::modules::d3d12x::prewarm_offline(all).map_err(anyhow::Error::msg)?;
+            println!("prewarm        completed ({made} pipelines processed)");
+            Ok(())
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),

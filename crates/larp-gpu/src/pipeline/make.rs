@@ -491,12 +491,19 @@ fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
     })
 }
 
+/// Set by [`prewarm_offline`] when running the standalone `larp prewarm` CLI
+/// subcommand (no title process): disables PSO memory retention and lets
+/// `prewarm_offline` own final flush + clean exit.
+static OFFLINE_PREWARM: AtomicBool = AtomicBool::new(false);
+static OFFLINE_PREWARM_ALL: AtomicBool = AtomicBool::new(false);
+
 fn keep_drawn_pipelines_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         // The same reading as the preload run's own check (`preload_asked`),
         // so `LARP_PRELOAD=0 ` (cmd keeps the space) is a normal run here too.
-        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
+        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
+            || OFFLINE_PREWARM.load(Ordering::Relaxed);
         !preload && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
     })
 }
@@ -1618,7 +1625,17 @@ fn listed() {
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
         let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
-        let prewarm_mode = super::incremental::prewarm_mode(preload);
+        let prewarm_mode = if OFFLINE_PREWARM.load(Ordering::Relaxed)
+            && std::env::var_os("LARP_PREWARM_MODE").is_none()
+        {
+            if OFFLINE_PREWARM_ALL.load(Ordering::Relaxed) {
+                super::incremental::PrewarmMode::All
+            } else {
+                super::incremental::PrewarmMode::Hot
+            }
+        } else {
+            super::incremental::prewarm_mode(preload)
+        };
         super::incremental::set_promote_all(prewarm_mode == super::incremental::PrewarmMode::All);
         let with_variant = super::created::quads();
         let drawn_set = if prewarm_mode == super::incremental::PrewarmMode::Hot {
@@ -1903,7 +1920,9 @@ fn progress() {
                             "pipelines (LARP_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
                         );
                     }
-                    if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
+                    if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
+                        && !OFFLINE_PREWARM.load(Ordering::Relaxed)
+                    {
                         preload_done(made);
                     }
                 }
@@ -2753,6 +2772,40 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 /// list and the blobs are on disk; the next start finds them all and its
 /// hold at the menu is short. `LARP_PRELOAD_FLUSH_S` (default 120): how long
 /// it waits at most for the blob writer before leaving.
+/// Runs the incremental pipeline prewarm pass (`listed()` + worker pool +
+/// manifest & incremental-index flush) directly against the cached pipeline
+/// catalog on disk without launching the title executable.
+///
+/// Caller must configure `use_shader_cache`, `use_pipeline_cache`, and
+/// `shader_replace::open()` before calling. Defaults to `PrewarmMode::Hot`
+/// unless `all` is `true` or `LARP_PREWARM_MODE` overrides it.
+pub fn prewarm_offline(all: bool) -> Result<u64, String> {
+    OFFLINE_PREWARM.store(true, Ordering::Relaxed);
+    OFFLINE_PREWARM_ALL.store(all, Ordering::Relaxed);
+    if crate::host::host().is_none() {
+        return Err("failed to initialize host D3D12 device".to_owned());
+    }
+    crate::descriptor::host::probe_view_limit();
+    super::incremental::ensure_loaded();
+    listed();
+    while !LISTED_QUEUED.load(Ordering::Relaxed)
+        || HOLD.load(Ordering::Relaxed)
+        || WAITING.load(Ordering::Relaxed) > 0
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let made = FINISHED.load(Ordering::Relaxed);
+    super::blobs::save_created();
+    let limit = Duration::from_secs(flush_limit_s(std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref()));
+    let began = Instant::now();
+    while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let not_written = super::blobs::queued_writes();
+    tracing::info!(made, blobs_not_written = not_written, "pipelines: offline prewarm done");
+    Ok(made)
+}
+
 fn preload_done(made: u64) {
     super::blobs::save_created();
     // The blobs are written by their own thread: until it has none left.

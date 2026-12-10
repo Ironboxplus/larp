@@ -1023,7 +1023,7 @@ pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
 
-pub use make::configure_graphics_pipeline_residency;
+pub use make::{configure_graphics_pipeline_residency, prewarm_offline};
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
