@@ -38,6 +38,10 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   A separate Intel Xe2 shader-correctness change is proposed in [#4533](https://github.com/larpcity/larp/pull/4533): a TGSM-only LDS fence, safer constant-selector permutation lowering, and an Intel-specific shader-cache key. It does not claim to fix the RT-off placed-buffer lifetime fault described here.
   A community B580 v4.1 build reduced the frequency of failures, but its B570 bisect reproduced page faults within roughly 1.5–3 minutes when individual command-memory, list-cut, per-list-allocation, or mesh-rest guards were disabled; a run with the guards enabled still faulted. These are mitigations, not a confirmed root fix, and those switches are specific to that community build.
   Set `LARP_D3D12_DRED=1`, test RT on and off separately, and attach `zip-logs` with the GPU, driver, build, and RT state. Intel's DRED runtime may return `PageFaultVA` without its top 16 bits; current LARP logs show the raw address and its sign-extended `(read as ...)` form.
+- **Intel Arc frame generation & OptiScaler / XeFG ([#5521](https://github.com/larpcity/larp/issues/5521)):**
+  - Larp's DLSS Super Resolution and DLSS Frame Generation paths require NVIDIA NGX (`_nvngx.dll` / `nvngx.dll`), which is not available on Intel Arc. Because no DLSS-G inputs are produced on Arc, OptiScaler's DLSS-G → XeFG route generates no frames (`DLSS not there: no NGX core` in `play.log`).
+  - Use the built-in **FSR** or **MVFG** frame generators (`frame_generator = fsr` or `mvfg`) with `upscaler = fsr` instead.
+  - On Arc B580, scenes are typically draw-call bound rather than fill-rate bound, and overly aggressive LOD reductions (e.g. `object_detail_distance 0.5` + `small_cull_threshold 2` + `grass_lod 0.25`) have been observed to worsen frame pacing and trigger `igfxnd` driver resets.
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
   - Delete `Larp\cache` after updating drivers or `larp.exe`.

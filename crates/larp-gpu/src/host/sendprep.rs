@@ -313,7 +313,11 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
         let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let (taken, order) = crate::list::detach(lists);
-        host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
+        let n_lists = host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
+        drop(submitted);
+        if queue == crate::queues::GRAPHICS && n_lists > 0 {
+            crate::dlssfg::graphics_submitted(host, n_lists);
+        }
         return;
     }
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
@@ -321,7 +325,11 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     if !reaches_min_weight(&hosts) {
         drop(hosts);
         let (taken, order) = crate::list::detach(lists);
-        host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
+        let n_lists = host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
+        drop(submitted);
+        if queue == crate::queues::GRAPHICS && n_lists > 0 {
+            crate::dlssfg::graphics_submitted(host, n_lists);
+        }
         return;
     }
     let (written, by_copy) = {
@@ -332,12 +340,17 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     // Release `&HostList` borrows before `list::detach` mutates `List.host` / `List.earlier`.
     drop(hosts);
     let bounds = plan_bounds(&sums);
+    let mut total_lists = 0usize;
     for (idx, pair) in bounds.windows(2).enumerate() {
         if idx > 0 {
             crate::submitzones::to(crate::submitzones::Place::Lock);
         }
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
-        host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
+        total_lists += host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
+    }
+    drop(submitted);
+    if queue == crate::queues::GRAPHICS && total_lists > 0 {
+        crate::dlssfg::graphics_submitted(host, total_lists);
     }
 }
 
