@@ -2725,6 +2725,38 @@ fn direct_constants_resolve_once_per_host_list() {
     assert_eq!(memo.get((7, 1), key), None);
 }
 
+/// Grey-box edge-case matrix for `direct_bytes` across `View::Constant`, raw and
+/// structured `View::Placed` buffer views, unaligned sizes, and out-of-range reads.
+#[test]
+fn direct_bytes_handles_structured_unaligned_and_boundary_buffer_views() {
+    // Constant view keeps exact (address, size) regardless of `end`.
+    assert_eq!(direct_bytes(&View::Constant(0x4000, 16), 256), Some((0x4000, 16)));
+    assert_eq!(direct_bytes(&View::Constant(0x4000, 257), 64), Some((0x4000, 257)));
+
+    // Structured buffer view (stride = 24 bytes, first = 2 -> +48 bytes, count = 10 -> 240 bytes).
+    let mut desc = [0u32; 16];
+    desc[1] = D3D12_SRV_DIMENSION_BUFFER.0 as u32;
+    desc[4] = 2;  // FirstElement
+    desc[6] = 10; // NumElements
+    desc[7] = 24; // StructureByteStride
+    desc[8] = 0;  // Flags (non-raw)
+    desc[10] = 0x2_0000;
+    let mut resource = [0u32; 14];
+    resource[0] = 1; // D3D12_RESOURCE_DIMENSION_BUFFER
+    let structured = View::Placed(false, resource, desc);
+    assert_eq!(direct_bytes(&structured, 64), Some((0x2_0030, 64)));
+    assert_eq!(direct_bytes(&structured, 512), Some((0x2_0030, 240)));
+
+    // Raw buffer view with unaligned byte offset (`FirstElement = 1` -> +4 bytes).
+    let mut raw_desc = [0u32; 16];
+    raw_desc[1] = D3D12_SRV_DIMENSION_BUFFER.0 as u32;
+    (raw_desc[4], raw_desc[6], raw_desc[8]) = (1, 8, D3D12_BUFFER_SRV_FLAG_RAW.0 as u32);
+    raw_desc[10] = 0x3_0000;
+    let unaligned_raw = View::Placed(false, resource, raw_desc);
+    assert_eq!(direct_bytes(&unaligned_raw, 16), Some((0x3_0004, 16)));
+    assert_eq!(direct_bytes(&unaligned_raw, 128), Some((0x3_0004, 32)));
+}
+
 /// [`DirectMemo`] keeps its memory however many views a list names (a long list of a
 /// million distinct views here); an answer it gives is always the one put for its key
 /// in this generation, never another key's (a later key may push it out); and its sets

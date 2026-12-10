@@ -18555,6 +18555,51 @@ mod w32_barrier_opt_tests {
             left_narrow.reads.is_empty(),
             "unguarded v_mov_b32 in narrowed-reach block must NOT coalesce ds_write WAW barriers"
         );
+
+        // 11. Regression: lane_uniform must reject `*_co_ci_u32` (per-lane carry-in) even
+        //     when all explicit value operands are constants/scalars.
+        let coci_words = [
+            0xBE84_03FFu32,
+            0x5555_5555,    // s_mov_b32 s4, 0x55555555
+            0xBE85_03FF,
+            0x5555_5555,    // s_mov_b32 s5, 0x55555555
+            0xD528_0607,    // v_add_co_ci_u32 v7, s[6:7], 0, 0, s[4:5] (VOP3B op 0x128)
+            (4u32 << 18) | (128u32 << 9) | 128u32,
+            0xBF81_0000,
+        ];
+        let code_coci: Vec<u8> = coci_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p_coci = ir::build(&code_coci, true, 8).expect("ir::build");
+        let st_coci = structure::structure(&p_coci).expect("structure");
+        assert_eq!(p_coci.blocks[0].insts[2].name(), "v_add_co_ci_u32");
+        let v7_coci = p_coci.blocks[0].insts[2].writes[0].1;
+        let all_coci = vec![true; p_coci.blocks.len()];
+        let uni_coci = lane_uniform(&p_coci, &st_coci, &all_coci, &[], true);
+        assert!(!uni_coci.contains(&v7_coci), "v_add_co_ci_u32 with constant operands must NEVER be uniform");
+
+        // 12. Regression: 1-block self-loop branching on a tainted `Atom::Uniform` scalar
+        //     must mark the self-loop block itself tainted in `tainted_scalars_and_blocks`.
+        let self_loop_words = [
+            0xBF06_8000u32, // block 0: s_cmp_eq_u32 s0, 0
+            0xBF84_0001,    // block 0: s_cbranch_scc0 +1 (skip block 1 -> block 2)
+            0xBE84_0381,    // block 1 (!all[1]): s_mov_b32 s4, 1 (taints s4)
+            0x7E0A_0287,    // block 2 (self-loop): v_mov_b32 v5, 7
+            0xBF06_8004,    // block 2: s_cmp_eq_u32 s4, 0
+            0xBF85_FFFD,    // block 2: s_cbranch_scc1 -3 (back to block 2)
+            0xBF81_0000,    // block 3: s_endpgm
+        ];
+        let code_loop: Vec<u8> = self_loop_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p_loop = ir::build(&code_loop, false, 8).expect("ir::build");
+        let st_loop = structure::structure(&p_loop).expect("structure");
+        assert!(p_loop.blocks.len() >= 3, "expected >=3 blocks, got {}", p_loop.blocks.len());
+        assert_eq!(p_loop.blocks[2].insts[0].name(), "v_mov_b32");
+        let v5_loop = p_loop.blocks[2].insts[0].writes[0].1;
+        let mut all_loop = vec![true; p_loop.blocks.len()];
+        all_loop[1] = false;
+        let uni_loop = lane_uniform(&p_loop, &st_loop, &all_loop, &[], true);
+        assert!(
+            !uni_loop.contains(&v5_loop),
+            "1-block self-loop controlled by a tainted scalar must NOT produce lane_uniform values"
+        );
     }
 }
 

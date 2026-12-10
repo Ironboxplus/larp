@@ -2136,4 +2136,77 @@ mod direct_tests {
             }
         }
     }
+
+    /// Grey-box verification of #5401 (AMD `constants_first` hoisting) + #5497
+    /// (`DATA_STATIC_WHILE_SET_AT_EXECUTE` on `SLOT_STRIDES`/`SLOT_SHIFTS`) + #3458
+    /// (`SLOT_DIRECT_BASE` promoted constant root SRVs): all three compose cleanly,
+    /// keep identical total dword count, mark only strides/shifts static, and
+    /// serialize cleanly through `D3D12SerializeVersionedRootSignature`.
+    #[test]
+    fn bindings_with_amd_hoisting_preserves_direct_constants_flags_and_serialization() {
+        use larp_shader::emit::{DirectConstant, SLOT_DIRECT_BASE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, UserData};
+
+        let mut vs_host = larp_shader::emit::host::stub_ps();
+        vs_host.user_data = vec![UserData { index: 3, slot: 0, root: larp_shader::RootType::Constants, dword: 3 }];
+        vs_host.root_srvs = vec![SLOT_STRIDES, SLOT_MEMORY, SLOT_DIRECT_BASE];
+        vs_host.direct_constants =
+            vec![DirectConstant { root_slot: SLOT_DIRECT_BASE, table_param: 0, entry: 0, end: 32 }];
+        let vs = stage_of(vs_host);
+
+        let mut ps_host = larp_shader::emit::host::stub_ps();
+        ps_host.user_data = vec![UserData { index: 5, slot: 0, root: larp_shader::RootType::Constants, dword: 5 }];
+        ps_host.root_srvs = vec![SLOT_SHIFTS, SLOT_DIRECT_BASE + 1];
+        ps_host.direct_constants =
+            vec![DirectConstant { root_slot: SLOT_DIRECT_BASE + 1, table_param: 0, entry: 1, end: 64 }];
+        let ps = stage_of(ps_host);
+
+        let pair = [(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)];
+        let (normal, _r0, _) = bindings(&pair, false).expect("normal bindings");
+        let (hoisted, _r1, bound) = bindings(&pair, true).expect("hoisted bindings");
+
+        assert_eq!(root_dwords(&hoisted), root_dwords(&normal));
+        assert_eq!(bound[0].user_data, Some((0, 4)));
+        assert_eq!(bound[1].user_data, Some((1, 6)));
+        assert_eq!(hoisted[0].ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+        assert_eq!(hoisted[1].ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+
+        let mut saw_static = 0usize;
+        let mut saw_direct_volatile = 0usize;
+        for p in &hoisted[2..] {
+            assert_eq!(p.ParameterType, D3D12_ROOT_PARAMETER_TYPE_SRV);
+            // SAFETY: checked ParameterType == SRV above.
+            let d = unsafe { p.Anonymous.Descriptor };
+            if d.ShaderRegister == u32::from(SLOT_STRIDES) || d.ShaderRegister == u32::from(SLOT_SHIFTS) {
+                assert_eq!(d.Flags, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE);
+                saw_static += 1;
+            } else {
+                assert_eq!(d.Flags, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE);
+                if d.ShaderRegister == u32::from(SLOT_DIRECT_BASE)
+                    || d.ShaderRegister == u32::from(SLOT_DIRECT_BASE + 1)
+                {
+                    saw_direct_volatile += 1;
+                }
+            }
+        }
+        assert_eq!(saw_static, 2);
+        assert_eq!(saw_direct_volatile, 2);
+
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: hoisted.len() as u32,
+                    pParameters: hoisted.as_ptr(),
+                    Flags: denied_stages(&[D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL]),
+                    ..Default::default()
+                },
+            },
+        };
+        let mut blob = None;
+        let mut err = None;
+        // SAFETY: valid root signature description backed by live `hoisted`.
+        let res = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut err)) };
+        assert!(res.is_ok(), "hoisted root signature failed serialization: {res:?}");
+        assert!(blob.is_some());
+    }
 }

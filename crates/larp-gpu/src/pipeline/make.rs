@@ -3027,6 +3027,48 @@ mod tests {
         assert!(!next_drawn_vram_low(true, target, 0, target, resume));
     }
 
+    /// Grey-box test combining upstream #4499 `retain_built_graphics` guarded-stride
+    /// sampling with the 8 GB VRAM hysteresis guard.
+    #[test]
+    fn retain_built_graphics_combines_guarded_stride_with_vram_hysteresis() {
+        let builds = AtomicU64::new(0);
+        let commit_low = AtomicBool::new(false);
+        let vram_low = AtomicBool::new(false);
+        let mut samples = 0u32;
+
+        // First `DRAWN_COMMIT_CHECK_STRIDE - 1` guarded builds retain without sampling.
+        for _ in 0..DRAWN_COMMIT_CHECK_STRIDE - 1 {
+            let keep = retain_built_graphics(true, &builds, &commit_low, || samples += 1)
+                && !vram_low.load(Ordering::Relaxed);
+            assert!(keep);
+        }
+        assert_eq!(samples, 0);
+
+        // On the stride boundary, `refresh_drawn_guards` trips VRAM hysteresis while
+        // Windows commit headroom is still OK -> retention pauses immediately.
+        let keep_at_stride = retain_built_graphics(true, &builds, &commit_low, || {
+            samples += 1;
+            vram_low.store(
+                next_drawn_vram_low(false, 7000 << 20, 7188 << 20, 6739 << 20, 6290 << 20),
+                Ordering::Relaxed,
+            );
+        }) && !vram_low.load(Ordering::Relaxed);
+        assert_eq!(samples, 1);
+        assert!(!keep_at_stride);
+        assert!(vram_low.load(Ordering::Relaxed));
+
+        // Once VRAM recovers below `place_limit`, guarded retention resumes cleanly.
+        vram_low.store(
+            next_drawn_vram_low(true, 6200 << 20, 7188 << 20, 6739 << 20, 6290 << 20),
+            Ordering::Relaxed,
+        );
+        assert!(!vram_low.load(Ordering::Relaxed));
+        assert!(
+            retain_built_graphics(true, &builds, &commit_low, || samples += 1)
+                && !vram_low.load(Ordering::Relaxed)
+        );
+    }
+
     #[test]
     fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
         let b = Some(Duration::from_millis(8));

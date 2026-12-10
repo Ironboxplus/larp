@@ -2318,4 +2318,410 @@ mod gpu {
             });
         }
     }
+
+    /// Queries whether `host` supports SM 6.2 native 16-bit shader ops (`half`).
+    fn supports_native_16bit(host: &Host) -> bool {
+        let mut opts4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        // SAFETY: valid feature query on live D3D12 device.
+        unsafe {
+            host.device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS4,
+                    (&raw mut opts4).cast(),
+                    size_of_val(&opts4) as u32,
+                )
+                .is_ok()
+                && opts4.Native16BitShaderOpsSupported.as_bool()
+        }
+    }
+
+    /// Runs `base_sh` and `opt_sh` on every available SM 6.6 backend (hardware + WARP)
+    /// and invokes `check(backend, case, opt_val, base_val)` for each test vector.
+    fn run_differential_gpu(
+        base_sh: &HostShader,
+        opt_sh: &HostShader,
+        require_native16: bool,
+        cases: &[[u32; 4]],
+        mut check: impl FnMut(&str, [u32; 4], u32, u32),
+    ) {
+        let _one = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ran_base = 0usize;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let host = match device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                    continue;
+                }
+            };
+            let base_out = run(&host, base_sh, cases, None)
+                .unwrap_or_else(|e| panic!("{label} baseline: {e}"));
+            ran_base += 1;
+            if require_native16 && !supports_native_16bit(&host) {
+                eprintln!("{label} does not support native 16-bit shader ops; skipped opt execution");
+                continue;
+            }
+            let opt_out = run(&host, opt_sh, cases, None)
+                .unwrap_or_else(|e| panic!("{label} optimized: {e}"));
+            for ((&case, &opt_val), &base_val) in cases.iter().zip(&opt_out).zip(&base_out) {
+                check(label, case, opt_val, base_val);
+            }
+        }
+        assert!(ran_base > 0, "no SM 6.6 device");
+    }
+
+    /// Black-box GPU/WARP differential suite for ALL FP16 instructions (both kept native
+    /// SM 6.2 `half` ops and exact-f32 fallback FMA/transcendentals) comparing baseline
+    /// (`native_f16=false, host_float_bits=0`) against RTX 4060 / Ada Lovelace config
+    /// (`native_f16=true, host_float_bits=0b111, nvidia=true`) across FP16 subnormals,
+    /// `±0.0`, max finite, FMA overflow-recovery pairs, `±Inf`, and `qNaN`.
+    #[test]
+    fn fp16_native_and_f32_fallback_match_baseline_on_gpu() {
+        struct Fp16ConfigGuard {
+            native: Option<bool>,
+            nvidia: Option<bool>,
+            bits: Option<u32>,
+        }
+        impl Drop for Fp16ConfigGuard {
+            fn drop(&mut self) {
+                lower::TEST_HOST_NATIVE_F16.set(self.native);
+                lower::TEST_HOST_NVIDIA.set(self.nvidia);
+                lower::set_test_host_float_bits(self.bits);
+            }
+        }
+        let with_fp16_cfg = |native: bool, nvidia: bool, bits: u32, body: &[u32]| -> HostShader {
+            let _g = Fp16ConfigGuard {
+                native: lower::TEST_HOST_NATIVE_F16.replace(Some(native)),
+                nvidia: lower::TEST_HOST_NVIDIA.replace(Some(nvidia)),
+                bits: lower::set_test_host_float_bits(Some(bits)),
+            };
+            build_valu_cs(body)
+        };
+        const fn vop2_vv(op: u32, vdst: u8, vsrc0: u8, vsrc1: u8) -> u32 {
+            ((op & 0x3F) << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | (vgpr(vsrc0) as u32)
+        }
+        const fn vop3_vvv(op: u32, vdst: u8, vsrc0: u8, vsrc1: u8, vsrc2: u8) -> [u32; 2] {
+            [
+                (0xD5u32 << 24) | ((op & 0x3FF) << 16) | (vdst as u32),
+                (vgpr(vsrc0) as u32) | ((vgpr(vsrc1) as u32) << 9) | ((vgpr(vsrc2) as u32) << 18),
+            ]
+        }
+        const fn vop3p_vvv(op: u16, vdst: u8, vsrc0: u8, vsrc1: u8, vsrc2: u8) -> [u32; 2] {
+            [
+                (0x33u32 << 26) | ((op as u32 & 0x7F) << 16) | (vdst as u32),
+                (0b111u32 << 27)
+                    | ((vgpr(vsrc2) as u32) << 18)
+                    | ((vgpr(vsrc1) as u32) << 9)
+                    | (vgpr(vsrc0) as u32),
+            ]
+        }
+        fn f16_lane_matches(got: u16, want: u16, allow_zero_sign: bool) -> bool {
+            let both_nan = (got & 0x7FFF) > 0x7C00 && (want & 0x7FFF) > 0x7C00;
+            if both_nan {
+                return true;
+            }
+            if allow_zero_sign && (got & 0x7FFF) == 0 && (want & 0x7FFF) == 0 {
+                return true;
+            }
+            got == want
+        }
+
+        // Preload v0 with 0xA5A5_1234 so scalar FP16 ops also prove upper-16-bit preservation.
+        let preload_v0 = [vop1(0x001, 0, 0xFF), 0xA5A5_1234];
+        let with_sentinel = |insts: &[u32]| -> Vec<u32> {
+            let mut out = preload_v0.to_vec();
+            out.extend_from_slice(insts);
+            out
+        };
+
+        // Edge FP16 values: +0, -0, +subnormals (skin SSS range), -subnormal, normal, max, Inf, qNaN.
+        const EDGE_F16: [u16; 12] = [
+            0x0000, // +0.0
+            0x8000, // -0.0
+            0x0001, // smallest +subnormal (5.96e-8)
+            0x0200, // +subnormal (3.05e-5, skin SSS range)
+            0x03FF, // largest +subnormal (6.097e-5)
+            0x8200, // -subnormal (-3.05e-5)
+            0x3800, // 0.5
+            0x3C00, // 1.0
+            0xBC00, // -1.0
+            0x7BFF, // 65504.0 (max finite)
+            0x7C00, // +Inf
+            0x7E00, // qNaN
+        ];
+
+        let mut pair_cases: Vec<[u32; 4]> = Vec::new();
+        for &a in &EDGE_F16 {
+            for &b in &EDGE_F16 {
+                pair_cases.push([0xDEAD_0000 | u32::from(a), 0xBEEF_0000 | u32::from(b), 0x3C00, 0]);
+            }
+        }
+
+        // 1. Scalar binary/unary native-half ops.
+        let scalar_specs: [(&str, Vec<u32>, bool, bool); 7] = [
+            ("v_add_f16", with_sentinel(&[vop2_vv(0x32, 0, 1, 2)]), false, true),
+            ("v_sub_f16", with_sentinel(&[vop2_vv(0x33, 0, 1, 2)]), false, true),
+            ("v_mul_f16", with_sentinel(&[vop2_vv(0x35, 0, 1, 2)]), false, true),
+            ("v_max_f16", with_sentinel(&[vop2_vv(0x39, 0, 1, 2)]), true, true),
+            ("v_min_f16", with_sentinel(&[vop2_vv(0x3A, 0, 1, 2)]), true, true),
+            ("v_rndne_f16", with_sentinel(&[vop1(0x05E, 0, vgpr(1))]), false, true),
+            // Exact-f32 fallback transcendentals (must remain finite on subnormal 0x0200).
+            ("v_rcp_f16", with_sentinel(&[vop1(0x054, 0, vgpr(1))]), false, false),
+        ];
+        for (name, body, allow_zero_sign, require_n16) in scalar_specs {
+            let base_sh = with_fp16_cfg(false, false, 0, &body);
+            let opt_sh = with_fp16_cfg(true, true, 0b111, &body);
+            run_differential_gpu(&base_sh, &opt_sh, require_n16, &pair_cases, |backend, case, got, want| {
+                assert_eq!(
+                    got >> 16,
+                    want >> 16,
+                    "{name} ({backend}): upper 16 bits corrupted on {case:#x?}: got={got:#010x} want={want:#010x}"
+                );
+                assert!(
+                    f16_lane_matches(got as u16, want as u16, allow_zero_sign),
+                    "{name} ({backend}): low f16 mismatch on ({:#06x}, {:#06x}): got={:#06x} want={:#06x}",
+                    case[0] as u16,
+                    case[1] as u16,
+                    got as u16,
+                    want as u16
+                );
+            });
+        }
+
+        // 2. Reverted FP16 transcendentals (`v_rsq_f16`, `v_sqrt_f16`, `v_log_f16`, `v_exp_f16`)
+        //    plus explicit black-box skin-SSS subnormal finiteness oracle (`0x0200 = 2^-15`).
+        let unary_cases: Vec<[u32; 4]> = EDGE_F16
+            .iter()
+            .map(|&a| [0x1234_0000 | u32::from(a), 0, 0, 0])
+            .collect();
+        for (name, op) in [
+            ("v_rcp_f16", 0x054u16),
+            ("v_sqrt_f16", 0x055),
+            ("v_rsq_f16", 0x056),
+            ("v_log_f16", 0x057),
+            ("v_exp_f16", 0x058),
+        ] {
+            let body = with_sentinel(&[vop1(op, 0, vgpr(1))]);
+            let base_sh = with_fp16_cfg(false, false, 0, &body);
+            let opt_sh = with_fp16_cfg(true, true, 0b111, &body);
+            run_differential_gpu(&base_sh, &opt_sh, false, &unary_cases, |backend, case, got, want| {
+                assert_eq!(got >> 16, 0xA5A5, "{name} ({backend}): upper half lost");
+                assert!(
+                    f16_lane_matches(got as u16, want as u16, false),
+                    "{name} ({backend}): mismatch on {:#06x}: got={:#06x} want={:#06x}",
+                    case[0] as u16,
+                    got as u16,
+                    want as u16
+                );
+                // Black-box oracle: subnormal 0x0200 (2^-15) MUST stay finite (never FTZ->Inf/NaN).
+                if (case[0] as u16) == 0x0200 {
+                    let h = got as u16;
+                    assert!(
+                        (h & 0x7C00) != 0x7C00,
+                        "{name} ({backend}): subnormal 0x0200 flushed to Inf/NaN ({h:#06x})"
+                    );
+                    if name == "v_rcp_f16" {
+                        // 1.0 / 2^-15 == 32768.0 == 0x7800.
+                        assert_eq!(h, 0x7800, "v_rcp_f16(2^-15) expected 32768.0 (0x7800), got {h:#06x}");
+                    }
+                }
+            });
+        }
+
+        // 3. Ternary FP16 ops: `v_max3_f16`, `v_min3_f16`, `v_med3_f16` (incl. NaN in each slot),
+        //    plus `v_fma_f16` & `v_fmac_f16` with overflow-recovery oracle (256*256 - 65504 == 32).
+        let ternary_cases: &[[u32; 4]] = &[
+            [0x5C00, 0x5C00, 0xFBFF, 0], // (256.0, 256.0, -65504.0) -> fma == 32.0 (0x5000), NOT +Inf
+            [0x0200, 0x3C00, 0x8200, 0], // subnormal mix
+            [0x3C00, 0x4000, 0x7E00, 0], // (1.0, 2.0, qNaN) -> med3 MUST return min(1.0, 2.0) = 1.0
+            [0x7E00, 0x3C00, 0x4000, 0], // (qNaN, 1.0, 2.0) -> med3 == 1.0
+            [0x4000, 0x7E00, 0x3C00, 0], // (2.0, qNaN, 1.0) -> med3 == 1.0
+            [0x0000, 0x8000, 0xBC00, 0], // (+0, -0, -1.0)
+            [0x7BFF, 0xBC00, 0x7C00, 0], // (max, -1.0, +Inf)
+        ];
+        let mut fmac_body = vec![vop1(0x001, 0, vgpr(3))];
+        fmac_body.push(vop2_vv(0x36, 0, 1, 2));
+        for (name, body, allow_zero_sign, require_n16, check_fma_oracle) in [
+            ("v_max3_f16", with_sentinel(&vop3_vvv(0x354, 0, 1, 2, 3)), true, true, false),
+            ("v_min3_f16", with_sentinel(&vop3_vvv(0x351, 0, 1, 2, 3)), true, true, false),
+            ("v_med3_f16", with_sentinel(&vop3_vvv(0x357, 0, 1, 2, 3)), true, true, false),
+            ("v_fma_f16", with_sentinel(&vop3_vvv(0x34B, 0, 1, 2, 3)), false, false, true),
+            ("v_fmac_f16", fmac_body, false, false, true),
+        ] {
+            let base_sh = with_fp16_cfg(false, false, 0, &body);
+            let opt_sh = with_fp16_cfg(true, true, 0b111, &body);
+            run_differential_gpu(&base_sh, &opt_sh, require_n16, ternary_cases, |backend, case, got, want| {
+                assert!(
+                    f16_lane_matches(got as u16, want as u16, allow_zero_sign),
+                    "{name} ({backend}): mismatch on ({:#06x}, {:#06x}, {:#06x}): got={:#06x} want={:#06x}",
+                    case[0] as u16,
+                    case[1] as u16,
+                    case[2] as u16,
+                    got as u16,
+                    want as u16
+                );
+                if check_fma_oracle && case == [0x5C00, 0x5C00, 0xFBFF, 0] {
+                    assert_eq!(
+                        got as u16, 0x5000,
+                        "{name} ({backend}): 256*256 - 65504 must equal 32.0 (0x5000), not unfused +Inf ({:#06x})",
+                        got as u16
+                    );
+                }
+                if name == "v_med3_f16" && (case[0] == 0x7E00 || case[1] == 0x7E00 || case[2] == 0x7E00) {
+                    assert_eq!(
+                        got as u16, 0x3C00,
+                        "v_med3_f16 ({backend}): NaN-to-min violated on {case:#x?}: got {:#06x}",
+                        got as u16
+                    );
+                }
+            });
+        }
+
+        // 4. Packed FP16x2 ops (`v_pk_add/mul/max/min/fma_f16`) checking both lanes independently.
+        let packed_cases: &[[u32; 4]] = &[
+            [0x5C00_5C00, 0xDC00_5C00, 0x7BFF_FBFF, 0], // lo: 256*256-65504=32, hi: 256*(-256)+65504=-32
+            [0x0200_0001, 0x3C00_3800, 0x8200_BC00, 0], // subnormals in both lanes
+            [0x8000_0000, 0x0000_8000, 0x3C00_BC00, 0], // +/-0 pairs
+            [0x7E00_7BFF, 0x3C00_7C00, 0x0000_0000, 0], // qNaN + Inf + max
+        ];
+        for (name, op, allow_zero_sign, require_n16) in [
+            ("v_pk_add_f16", 0x00Fu16, false, true),
+            ("v_pk_mul_f16", 0x010, false, true),
+            ("v_pk_min_f16", 0x011, true, true),
+            ("v_pk_max_f16", 0x012, true, true),
+            ("v_pk_fma_f16", 0x00E, false, false),
+        ] {
+            let body = vop3p_vvv(op, 0, 1, 2, 3);
+            let base_sh = with_fp16_cfg(false, false, 0, &body);
+            let opt_sh = with_fp16_cfg(true, true, 0b111, &body);
+            run_differential_gpu(&base_sh, &opt_sh, require_n16, packed_cases, |backend, case, got, want| {
+                assert!(
+                    f16_lane_matches(got as u16, want as u16, allow_zero_sign)
+                        && f16_lane_matches((got >> 16) as u16, (want >> 16) as u16, allow_zero_sign),
+                    "{name} ({backend}): mismatch on {case:#x?}: got={got:#010x} want={want:#010x}"
+                );
+                if name == "v_pk_fma_f16" && case == packed_cases[0] {
+                    assert_eq!(got, 0xD000_5000, "v_pk_fma_f16 ({backend}) overflow-recovery oracle failed: {got:#010x}");
+                }
+            });
+        }
+    }
+
+    /// Black-box GPU/WARP verification of hardware `Ubfe`/`Ibfe` lowering for
+    /// `v_bfe_u32` (`VOP3 0x148`) and `v_bfe_i32` (`VOP3 0x149`) across boundary
+    /// widths (`0, 1, 7, 16, 31, 32, 33`), offsets (`0, 1, 15, 16, 31, 32, 33`),
+    /// and sign-bit patterns against exact RDNA2 ISA semantics.
+    #[test]
+    fn bfe_u32_and_i32_match_reference_on_gpu() {
+        const fn vop3_vvv(op: u32, vdst: u8, vsrc0: u8, vsrc1: u8, vsrc2: u8) -> [u32; 2] {
+            [
+                (0xD5u32 << 24) | ((op & 0x3FF) << 16) | (vdst as u32),
+                (vgpr(vsrc0) as u32) | ((vgpr(vsrc1) as u32) << 9) | ((vgpr(vsrc2) as u32) << 18),
+            ]
+        }
+        fn ref_bfe(val: u32, off_raw: u32, width_raw: u32, signed: bool) -> u32 {
+            let off = off_raw & 0x1F;
+            let width = width_raw & 0x1F;
+            if width == 0 {
+                return 0;
+            }
+            if signed {
+                if off + width < 32 {
+                    (((val << (32 - off - width)) as i32) >> (32 - width)) as u32
+                } else {
+                    ((val as i32) >> off) as u32
+                }
+            } else if off + width < 32 {
+                (val << (32 - off - width)) >> (32 - width)
+            } else {
+                val >> off
+            }
+        }
+
+        let vals = [0x0000_0000u32, 0x8000_0000, 0x7FFF_FFFF, 0xFFFF_FFFF, 0xA5A5_5A5A, 0x1234_5678];
+        let offs = [0u32, 1, 15, 16, 31, 32, 33];
+        let widths = [0u32, 1, 7, 16, 31, 32, 33];
+        let mut cases = Vec::new();
+        for &v in &vals {
+            for &o in &offs {
+                for &w in &widths {
+                    cases.push([v, o, w, 0]);
+                }
+            }
+        }
+
+        for (name, op, signed) in [("v_bfe_u32", 0x148u32, false), ("v_bfe_i32", 0x149, true)] {
+            let shader = build_valu_cs(&vop3_vvv(op, 0, 1, 2, 3));
+            run_cases(&shader, &cases, |backend, [val, off, width, _], got| {
+                let want = ref_bfe(val, off, width, signed);
+                assert_eq!(
+                    got, want,
+                    "{name} ({backend}): mismatch for val={val:#010x} off={off} width={width}: got={got:#010x} want={want:#010x}"
+                );
+            });
+        }
+    }
+
+    /// Black-box GPU/WARP differential verification of `v_cndmask_b32` with scalar
+    /// bitmask + `v_readfirstlane_b32`, and Wave32 `opt::MASKED_SELECT` OFF vs ON.
+    #[test]
+    fn masked_select_and_cndmask_match_baseline_on_gpu() {
+        use super::super::{bitcode::opt, with_shader_opt};
+
+        // 1. `v_cndmask_b32 v5, 0, 1, s[0:1]` followed by `v_readfirstlane_b32 s6, v5; v_mov_b32 v0, s6`.
+        //    Tests both constant-operand `v_cndmask_b32` and non-bypassed `v_readfirstlane_b32`.
+        let cnd_body = [
+            0xD501_0005u32,
+            (0u32 << 18) | (129u32 << 9) | 128u32, // v_cndmask_b32 v5, 0, 1, s[0:1]
+            vop1(0x002, 6, vgpr(5)),               // v_readfirstlane_b32 s6, v5
+            vop1(0x001, 0, sgpr(6)),               // v_mov_b32 v0, s6
+        ];
+        let cnd_cases: &[[u32; 4]] = &[
+            [0x0000_0000, 0, 0, 0],
+            [0x0000_0001, 0, 0, 0],
+            [0x5555_5555, 0x5555_5555, 0, 0],
+            [0xAAAA_AAAA, 0xAAAA_AAAA, 0, 0],
+            [0xFFFF_FFFF, 0xFFFF_FFFF, 0, 0],
+        ];
+        let prev_wave = lower::TEST_HOST_WAVE.replace(Some(32));
+        let cnd_sh = build_valu_cs(&cnd_body);
+        lower::TEST_HOST_WAVE.set(prev_wave);
+        run_cases(&cnd_sh, cnd_cases, |backend, [mask_lo, ..], got| {
+            let want = mask_lo & 1;
+            assert_eq!(got, want, "v_cndmask_b32+readfirstlane ({backend}) mask={mask_lo:#010x}");
+        });
+
+        // 2. Per-lane `s_and_saveexec` conditional write: `MASKED_SELECT` OFF vs ON on Wave32.
+        //    v0 = v1; v_cmp_eq_u32 vcc_lo, v3, 0; s_and_saveexec_b32 s6, vcc_lo;
+        //    v_mov_b32 v0, v2; s_or_b32 exec_lo, exec_lo, s6.
+        let ms_body = [
+            vop1(0x001, 0, vgpr(1)),
+            0x7D84_0680u32, // v_cmp_eq_u32 vcc_lo, 0, v3 (VOPC op 0xC2: 0x7C00_0000 | 0xC2<<17 | 3<<9 | 128)
+            0xBE86_3C6A,    // s_and_saveexec_b32 s6, vcc_lo
+            vop1(0x001, 0, vgpr(2)),
+            0x887E_067E,    // s_or_b32 exec_lo, exec_lo, s6
+        ];
+        let ms_cases: &[[u32; 4]] = &[
+            [0x1111_2222, 0x3333_4444, 0, 0],
+            [0x1111_2222, 0x3333_4444, 1, 0],
+            [0xDEAD_BEEF, 0xCAFE_BABE, 0, 0],
+            [0xDEAD_BEEF, 0xCAFE_BABE, 7, 0],
+        ];
+        struct ResetWave(Option<u32>);
+        impl Drop for ResetWave {
+            fn drop(&mut self) {
+                lower::TEST_HOST_WAVE.set(self.0);
+            }
+        }
+        let _wave_guard = ResetWave(lower::TEST_HOST_WAVE.replace(Some(32)));
+        let base_ms = with_shader_opt(opt::ALL & !opt::MASKED_SELECT, || build_valu_cs(&ms_body));
+        let opt_ms = with_shader_opt(opt::ALL, || build_valu_cs(&ms_body));
+        run_differential_gpu(&base_ms, &opt_ms, false, ms_cases, |backend, case, got, want| {
+            let oracle = if case[2] == 0 { case[1] } else { case[0] };
+            assert_eq!(got, want, "MASKED_SELECT ({backend}) mismatch on {case:#x?}");
+            assert_eq!(got, oracle, "MASKED_SELECT ({backend}) oracle mismatch on {case:#x?}");
+        });
+    }
 }

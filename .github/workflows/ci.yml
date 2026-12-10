@@ -363,3 +363,204 @@ jobs:
       - name: Show sccache stats
         if: always() && steps.filter.outputs.code_changed == 'true'
         run: sccache --show-stats
+
+  windows-coverage:
+    name: Code Coverage Report (llvm-cov)
+    needs: hygiene
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+
+      - name: Detect docs/locales-only PR (fast path)
+        id: filter
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
+          if [ -z "$NON_DOCS" ]; then
+            echo "Docs/locales-only PR detected — skipping coverage run."
+            echo "code_changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install stable Rust toolchain with llvm-tools
+        if: steps.filter.outputs.code_changed == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        if: steps.filter.outputs.code_changed == 'true'
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Cache Cargo dependencies for coverage
+        if: steps.filter.outputs.code_changed == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: win-cov-v1
+          cache-all-crates: true
+          cache-on-failure: false
+          save-if: true
+
+      - name: Identify DXC compiler version for shader cache key
+        id: dxc-id
+        if: steps.filter.outputs.code_changed == 'true'
+        shell: pwsh
+        run: |
+          $kits = 'C:\Program Files (x86)\Windows Kits\10\bin'
+          $dxc = $null
+          if (Test-Path $kits) {
+            $dxc = Get-ChildItem -LiteralPath $kits -Directory |
+              Sort-Object Name |
+              ForEach-Object { Join-Path $_.FullName 'x64\dxc.exe' } |
+              Where-Object { Test-Path $_ } |
+              Select-Object -Last 1
+          }
+          if (-not $dxc) {
+            $cmd = Get-Command dxc.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $dxc = $cmd.Source }
+          }
+          if ($dxc -and (Test-Path $dxc)) {
+            $hash = (Get-FileHash -LiteralPath $dxc -Algorithm SHA256).Hash.Substring(0, 16)
+            "hash=$hash" >> $env:GITHUB_OUTPUT
+            Write-Host "DXC compiler: $dxc ($hash)"
+          } else {
+            "hash=unknown" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Cache compiled DXC replacement shaders
+        id: shader-cache
+        if: steps.filter.outputs.code_changed == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/shader-replace
+            target/shader-replace.defines
+          key: dxc-shaders-cov-${{ runner.os }}-${{ steps.dxc-id.outputs.hash }}-${{ hashFiles('shaders/**', 'apps/larp/build.rs', 'apps/larp/build_support/**') }}
+
+      - name: Refresh cached shader mtimes after checkout
+        if: steps.filter.outputs.code_changed == 'true' && steps.shader-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          if (Test-Path target/shader-replace) {
+            $now = [DateTime]::UtcNow
+            Get-ChildItem -LiteralPath target/shader-replace -Recurse -File | ForEach-Object {
+              $_.LastWriteTimeUtc = $now
+            }
+          }
+
+      - name: Run instrumented workspace tests and emit coverage reports
+        if: steps.filter.outputs.code_changed == 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path coverage | Out-Null
+          cargo llvm-cov --workspace --no-report
+          cargo llvm-cov report --lcov --output-path coverage/lcov.info
+          cargo llvm-cov report --json --summary-only --output-path coverage/summary.json
+
+      - name: Publish per-crate and critical-module coverage summary
+        if: steps.filter.outputs.code_changed == 'true'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          with open("coverage/summary.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          entry = data["data"][0]
+          totals = entry["totals"]
+          files = entry.get("files", [])
+
+          crates = {}
+          critical = [
+              "crates/larp-shader/src/emit/lower.rs",
+              "crates/larp-shader/src/emit/bitcode/opt.rs",
+              "crates/larp-shader/src/emit/shader.rs",
+              "crates/larp-gpu/src/draw.rs",
+              "crates/larp-gpu/src/pipeline/host.rs",
+              "crates/larp-gpu/src/pipeline/make.rs",
+              "crates/larp-gpu/src/rt.rs",
+              "crates/larp-gpu/src/shadow.rs",
+          ]
+          crit_rows = {}
+
+          for item in files:
+              p = item["filename"].replace("\\", "/")
+              s = item["summary"]
+              lc, lt = s["lines"]["covered"], s["lines"]["count"]
+              fc, ft = s["functions"]["covered"], s["functions"]["count"]
+              rc, rt = s["regions"]["covered"], s["regions"]["count"]
+              parts = p.split("/")
+              crate = "other"
+              for marker in ("crates", "apps"):
+                  if marker in parts:
+                      idx = parts.index(marker)
+                      if idx + 1 < len(parts):
+                          crate = f"{marker}/{parts[idx + 1]}"
+                          break
+              c = crates.setdefault(crate, [0, 0, 0, 0, 0, 0])
+              c[0] += lc; c[1] += lt; c[2] += fc; c[3] += ft; c[4] += rc; c[5] += rt
+              for rel in critical:
+                  if p.endswith(rel):
+                      crit_rows[rel] = (lc, lt, fc, ft, rc, rt)
+
+          def pct(a, b):
+              return f"{(100.0 * a / b):.2f}%" if b else "n/a"
+
+          lines = [
+              "## Workspace Code Coverage (llvm-cov)",
+              "",
+              f"- **Total Lines**: `{totals['lines']['covered']}/{totals['lines']['count']}` ({totals['lines']['percent']:.2f}%)",
+              f"- **Total Functions**: `{totals['functions']['covered']}/{totals['functions']['count']}` ({totals['functions']['percent']:.2f}%)",
+              f"- **Total Regions**: `{totals['regions']['covered']}/{totals['regions']['count']}` ({totals['regions']['percent']:.2f}%)",
+              "",
+              "### By Crate",
+              "| Crate | Lines | Functions | Regions |",
+              "|---|---:|---:|---:|",
+          ]
+          for k in sorted(crates):
+              lc, lt, fc, ft, rc, rt = crates[k]
+              lines.append(f"| `{k}` | {lc}/{lt} ({pct(lc, lt)}) | {fc}/{ft} ({pct(fc, ft)}) | {rc}/{rt} ({pct(rc, rt)}) |")
+
+          lines.extend([
+              "",
+              "### Critical GPU / Shader Modules",
+              "| Module | Lines | Functions | Regions |",
+              "|---|---:|---:|---:|",
+          ])
+          for rel in critical:
+              if rel in crit_rows:
+                  lc, lt, fc, ft, rc, rt = crit_rows[rel]
+                  lines.append(f"| `{rel}` | {lc}/{lt} ({pct(lc, lt)}) | {fc}/{ft} ({pct(fc, ft)}) | {rc}/{rt} ({pct(rc, rt)}) |")
+
+          md = "\n".join(lines) + "\n"
+          print(md)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as out:
+                  out.write(md)
+          PY
+
+      - name: Upload coverage artifacts (14-day retention)
+        if: steps.filter.outputs.code_changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.event_name == 'pull_request' && format('larp-cov-pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) || format('larp-cov-win-{0}', github.sha) }}
+          path: |
+            coverage/lcov.info
+            coverage/summary.json
+          retention-days: 14
+          if-no-files-found: error

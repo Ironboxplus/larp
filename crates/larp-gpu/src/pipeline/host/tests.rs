@@ -298,6 +298,7 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
         );
     }
     // `SLOT_MEMORY` (concurrently mutated shared CPU directory), title root SRVs,
+    // promoted direct-constant root SRVs (`SLOT_DIRECT_BASE..+MAX_DIRECT_SLOTS`),
     // and RTAS root SRVs stay DATA_VOLATILE.
     for slot in [
         0u8,
@@ -305,10 +306,14 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
         larp_shader::emit::SLOT_MEMORY,
         larp_shader::emit::sites::SLOT_RTAS,
         larp_shader::emit::sites::SLOT_RTAS + 1,
-    ] {
+    ]
+    .into_iter()
+    .chain((0..larp_shader::emit::MAX_DIRECT_SLOTS).map(|k| larp_shader::emit::SLOT_DIRECT_BASE + k))
+    {
         assert_eq!(
             super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot),
-            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+            "root SRV slot {slot} must remain DATA_VOLATILE"
         );
     }
     // All UAVs stay DATA_VOLATILE (never static), even if a UAV ever shared a
@@ -328,12 +333,14 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
     }
 
     // Verify D3D12SerializeVersionedRootSignature accepts a combined root signature
-    // containing static layer SRVs, volatile CBV, volatile title/memory SRV, and volatile UAV.
+    // containing static layer SRVs, volatile CBV, volatile direct-constant SRV,
+    // volatile title/memory SRV, and volatile UAV.
     let params = [
         (D3D12_ROOT_PARAMETER_TYPE_CBV, 0u8),
         (D3D12_ROOT_PARAMETER_TYPE_SRV, larp_shader::emit::SLOT_STRIDES),
         (D3D12_ROOT_PARAMETER_TYPE_SRV, larp_shader::emit::SLOT_SHIFTS),
         (D3D12_ROOT_PARAMETER_TYPE_SRV, larp_shader::emit::SLOT_MEMORY),
+        (D3D12_ROOT_PARAMETER_TYPE_SRV, larp_shader::emit::SLOT_DIRECT_BASE),
         (D3D12_ROOT_PARAMETER_TYPE_SRV, 1u8),
         (D3D12_ROOT_PARAMETER_TYPE_UAV, larp_shader::emit::SLOT_FAULTS),
     ]
