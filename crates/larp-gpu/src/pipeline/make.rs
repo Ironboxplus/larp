@@ -195,14 +195,23 @@ impl Pending {
         let always_keep = compute || keep_graphics_pipelines();
         let guarded = keep_drawn || keep_quad || world;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, paused);
+        let is_hot_tier = always_keep || keep_drawn || keep_quad || world;
+        if is_hot_tier {
+            super::incremental::mark_hot_shaders(&self.shaders);
+        }
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature. Under
         // incremental mode, only pipelines with a dirty shader or root feature
-        // bypass `Warm::Skip`.
-        let dirty = super::incremental::is_pipeline_dirty(&self.key, &self.shaders, self.base.is_some());
-        let expected = if warming && !dirty { super::manifest::expected(&self.key) } else { None };
+        // bypass `Warm::Skip`, and warming pipelines with unchanged shader
+        // outputs short-circuit via Early Cutoff before D3D12 PSO compilation.
+        let dirty = super::incremental::is_pipeline_dirty(&self.key, &self.shaders, self.base.is_some(), is_hot_tier);
+        let early_cutoff = warming
+            && dirty
+            && super::manifest::mode() == super::manifest::Mode::On
+            && super::incremental::try_early_cutoff(&self.key, &self.shaders, self.base.is_some(), is_hot_tier);
+        let expected = if warming && (!dirty || early_cutoff) { super::manifest::expected(&self.key) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
             warming,
@@ -214,7 +223,12 @@ impl Pending {
             let mut stage_names = Vec::with_capacity(self.shaders.len());
             let mut hosts = Vec::with_capacity(self.shaders.len());
             for s in &self.shaders {
-                if let Some(t) = s.translated() {
+                let translated = if self.base.is_some() && s.stage == "pixel" {
+                    s.quad_translated()
+                } else {
+                    s.translated()
+                };
+                if let Some(t) = translated {
                     stage_names.push(s.stage);
                     hosts.push(&t.host);
                 }
@@ -1452,6 +1466,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     {
         p.world.store(true, Ordering::Relaxed);
     }
+    if p.computes() || keep_drawn_pipeline(&p.key) || p.base.is_some() {
+        super::incremental::mark_hot_shaders(&p.shaders);
+    }
     queue(&p);
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
@@ -1591,6 +1608,7 @@ fn listed() {
         super::manifest::load();
         let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
         let prewarm_mode = super::incremental::prewarm_mode(preload);
+        super::incremental::set_promote_all(prewarm_mode == super::incremental::PrewarmMode::All);
         let with_variant = super::created::quads();
         let drawn_set = if prewarm_mode == super::incremental::PrewarmMode::Hot {
             Some(super::created::drawn())
@@ -1609,10 +1627,11 @@ fn listed() {
                 || with_variant.contains(p.key())
                 || drawn_set.as_ref().is_none_or(|d| d.contains(p.key()));
             if is_hot {
+                super::incremental::mark_hot_shaders(&p.shaders);
                 queue(&p);
                 queued += 1;
             } else {
-                let is_dirty = super::incremental::is_pipeline_dirty(p.key(), &p.shaders, p.base.is_some());
+                let is_dirty = super::incremental::is_pipeline_dirty(p.key(), &p.shaders, p.base.is_some(), false);
                 if super::manifest::mode() == super::manifest::Mode::On
                     && !is_dirty
                     && super::manifest::expected(p.key()).as_deref().is_some_and(super::blobs::on_disk)
@@ -1861,6 +1880,8 @@ fn progress() {
                         blob_writer_queue_peak = super::blobs::queue_peak(),
                         shader_cache_hits,
                         shader_cache_misses,
+                        early_cutoff_hits = super::incremental::EARLY_CUTOFF_HITS.load(Ordering::Relaxed),
+                        dirty_pipelines = super::incremental::DIRTY_PIPELINES.load(Ordering::Relaxed),
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );

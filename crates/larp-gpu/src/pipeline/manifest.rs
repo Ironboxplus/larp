@@ -602,9 +602,10 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&[u8::from(larp_shader::emit::host_uses_native_f16())]);
     hash.update(&[u8::from(larp_shader::emit::host_uses_hw_f16_rtz())]);
-    // Compiler-default pass changes are tracked fine-grained via `PASS_VERSION`
-    // in `incremental.rs`, not via `env_identity` cascade invalidation. Only
-    // hash `shader_opt()` when `LARP_SHADER_OPT` is explicitly overridden.
+    // `env_identity` tracks immutable host/driver/user-override settings only.
+    // Compiler default pass evolution is owned strictly by `incremental.rs`
+    // (`PASS_VERSION` / `HOT_PASS_VERSION`), never by `env_identity`, so
+    // upgrading compiler passes never triggers whole-cache invalidation.
     let shader_opt_env = if std::env::var_os("LARP_SHADER_OPT").is_some() {
         larp_shader::emit::shader_opt()
     } else {

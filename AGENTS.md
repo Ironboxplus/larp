@@ -61,3 +61,23 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 ## 5. Release Candidates & Revert-First Policy
 - **Soak before tagging stable:** Test release candidates on Windows NVIDIA, Windows AMD, and Linux/Proton (pre-release channels) before cutting a stable tag.
 - **Revert first on regressions:** When a merged PR causes a confirmed visual, crash, or performance regression, **revert it first** cleanly instead of stacking speculative band-aid fixes on top of a broken commit.
+
+## 6. Local Fork (`perf/16gb-8gb-opt-v3`) Hard Lessons & Non-Negotiable Rules
+These rules are distilled from confirmed post-mortems (`9e8c478` visual regressions; `dbf8dd09..65e1c0c5` incremental cache / ABI breakdown) and MUST be enforced on every commit on this branch:
+
+1. **Zero Full-Cache Recompile on Local Machine (Incremental-First Invariant):**
+   - Never break inheritance of the existing on-disk `Larp/cache/` (`baseline_build` + `env_identity` compatibility in `crates/larp-gpu/src/pipeline/incremental.rs` and `manifest.rs`). Every build from this point forward must compile incrementally — cold never-drawn pipelines (~81k) must stay `Warm::Skip` unless explicitly opted into full rebuild (`LARP_PREWARM_MODE=all` / `LARP_INCREMENTAL_CACHE=0`).
+   - Never zero out pass version tables (`PASS_VERSION = [0; 64]`) as a band-aid to avoid stage-wide recompilation (`65e1c0c5` lesson). Doing so turns all shipped compiler optimizations into silent dead code while leaving stale cached shaders on disk. Instead, use **Hot-First Tiered Promotion** (`HOT_PASS_VERSION` targeting active `drawn-pipelines.txt` + compute + quad shaders) paired with **static container feature classification**, **`rules_for` digest tracking**, and **real output-hash Early Cutoff**.
+2. **ABI Coexistence Must Never Degrade the Hot Draw Path:**
+   - Any shader/runtime ABI change (e.g., `t252` `HostShader::packed_shifts`) must never leave active gameplay draws hitting a CPU copy/strip fallback (`draw.rs` `strip_shifts` lesson). When shipping an ABI-changing optimization, hot shaders must be promoted in the same release via `HOT_PASS_VERSION` so ≥99% of runtime draws hit the zero-copy fast path, while cold/replacement shaders retain safe fallback coexistence.
+3. **Clean Separation of `env_identity` vs Compiler Pass Versions:**
+   - `manifest::env_identity()` tracks ONLY immutable host/driver/user-override settings (adapter, driver, view limits, wave mode, explicit `LARP_*` translation overrides). Compiler default pass evolution is owned strictly by `incremental.rs` pass/feature digests — never conflate them or trigger whole-cache cascades on compiler edits.
+4. **Never Default-Enable Unverified Compiler Passes or Violate Upstream Numerical Guards:**
+   - Never default-enable passes upstream keeps opt-in or reverted on hardware evidence: `BARRIERS=4096` (CTA desync / 16×16 shadow blocks), unsound `lane_uniform` shortcuts, `HOIST`/`LICM` on NVIDIA Ada Wave32 (VGPR register pressure regression + UAV-alias hazard), `MASKED_SELECT` (0 FPS on NVIDIA), or unverified FP16 `FMad`/transcendentals (skin SSS black mask / water banding).
+   - Every new DXIL lowering or optimization pass requires both `dxil.dll` validation tests and bit-exact / hardware differential tests (`crates/larp-shader/src/emit/buffer_tests.rs`).
+5. **One Logical Scope per Commit, CI-Only Builds, Never Push to `upstream`:**
+   - Never bundle unrelated cache/ABI, GPU runtime/Gap, and shader compiler changes into one mega-commit. Keep commits atomic (`cache`, `gpu-gap`, `shader-pass`, `shader-replace`) so every step is independently bisectable and measurable.
+   - Do NOT run `cargo build` or `cargo test` locally on this machine; verify all builds and tests through GitHub Actions CI on `origin` (`Ironboxplus/larp`). **Never push to `upstream` (`larpcity/larp`).**
+6. **Mandatory Real-Hardware Verification & Journal Sync:**
+   - Before declaring any optimization complete, deploy the CI-built `larp.exe` (and updated `shader-replace/` if touched), verify incremental compile logs (`shader_cache_misses` matches only targeted/hot scope), measure FPS / frame time / GPU Busy% / Gap (`between lists`) / VRAM (`cardmem`) on the RTX 4060, and visually check the 3 high-risk scenes: **character face close-up (SSS)**, **outdoor hard sunlight shadow edges (16×16 tile/shadow filtering)**, and **outdoor water reflections**.
+   - Record every milestone, commit SHA, deployed SHA-256, and measured numbers immediately in `journal.md` and the retrieval MCP journal.

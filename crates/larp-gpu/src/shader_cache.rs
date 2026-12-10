@@ -296,6 +296,17 @@ fn root_type(code: u32) -> RootType {
 }
 
 /// Little-endian words and length-prefixed lists.
+/// Canonical 128-bit content hash of a translated [`HostShader`] (DXIL bytecode,
+/// root-signature interface metadata, and `packed_shifts` ABI marker) used for
+/// incremental Early Cutoff.
+pub(crate) fn content_hash16(s: &HostShader) -> [u8; 16] {
+    let encoded = encode(s);
+    let digest = blake3::hash(&encoded);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest.as_bytes()[..16]);
+    out
+}
+
 fn encode(s: &HostShader) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());

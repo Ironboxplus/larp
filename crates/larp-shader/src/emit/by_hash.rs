@@ -487,6 +487,55 @@ fn scoped_counted_digest() -> &'static [u8; 32] {
     scoped_digest(&DIGEST, crate::SCOPED_COUNTED)
 }
 
+/// 64-bit aggregate fingerprint of all per-shader rule tables (`by_hash/*.rs`,
+/// `sites/table.rs`) and scoped subsystem sources (`SCOPED_*`). Used by the
+/// incremental pipeline cache to detect in O(1) whether any `rules_for` input
+/// could have changed since the previous run.
+pub fn rules_sources_fingerprint() -> [u8; 8] {
+    static FP: std::sync::OnceLock<[u8; 8]> = std::sync::OnceLock::new();
+    *FP.get_or_init(|| {
+        let mut h = blake3::Hasher::new();
+        h.update(b"LARP-RULES-SRC-V1");
+        let tables: [&str; 15] = [
+            include_str!("by_hash/alike.rs"),
+            include_str!("by_hash/batched_lane_reads.rs"),
+            include_str!("by_hash/chosen_samplers.rs"),
+            include_str!("by_hash/code.rs"),
+            include_str!("by_hash/counted_views.rs"),
+            include_str!("by_hash/defrag_scan.rs"),
+            include_str!("by_hash/exchanged_adds.rs"),
+            include_str!("by_hash/half_wave_lds.rs"),
+            include_str!("by_hash/idle_lds_reads.rs"),
+            include_str!("by_hash/ordered_views.rs"),
+            include_str!("by_hash/own_barriers.rs"),
+            include_str!("by_hash/rules.rs"),
+            include_str!("by_hash/stripped_gone.rs"),
+            include_str!("by_hash/whole.rs"),
+            include_str!("sites/table.rs"),
+        ];
+        for t in tables {
+            h.update(&(t.len() as u64).to_le_bytes());
+            h.update(t.as_bytes());
+        }
+        for d in [
+            scoped_rayquery_digest(),
+            scoped_sites_plan_digest(),
+            scoped_alike_digest(),
+            scoped_own_bits_digest(),
+            scoped_pairs_digest(),
+            scoped_intersect_digest(),
+            scoped_perm_digest(),
+            scoped_counted_digest(),
+        ] {
+            h.update(d);
+        }
+        let digest = h.finalize();
+        let mut out = [0u8; 8];
+        out.copy_from_slice(&digest.as_bytes()[..8]);
+        out
+    })
+}
+
 pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bool) -> bool {
     host_wave32
         && program.wave64

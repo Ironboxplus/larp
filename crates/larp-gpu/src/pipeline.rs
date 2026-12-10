@@ -272,6 +272,12 @@ impl Shader {
         )
     }
 
+    /// Whether this shader's `lists` fallback translation was materialized
+    /// (for >64-dword root signatures or replaced shaders).
+    pub(crate) fn used_lists_fallback(&self) -> bool {
+        self.lists.get().is_some()
+    }
+
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
@@ -449,6 +455,7 @@ fn translate(container: &[u8], quad_masked: bool, lists: bool) -> Result<Transla
     incremental::note_shader_translated(
         incremental::container_hash64(container),
         variant,
+        container,
         &host,
         &programs,
     );
