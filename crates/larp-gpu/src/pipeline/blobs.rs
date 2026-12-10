@@ -307,6 +307,11 @@ pub(crate) fn save_created() {
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
         None => {}
     }
+    match super::incremental::flush(!super::make::holding_input()) {
+        Some(Ok(shaders)) => tracing::debug!(shaders, "pipeline incremental cache: saved for the next start"),
+        Some(Err(e)) => tracing::warn!(error = %e, "pipeline incremental cache: not saved"),
+        None => {}
+    }
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled

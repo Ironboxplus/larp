@@ -446,6 +446,12 @@ fn translate(container: &[u8], quad_masked: bool, lists: bool) -> Result<Transla
     } else {
         crate::shader_cache::host_shader(container)?
     };
+    incremental::note_shader_translated(
+        incremental::container_hash64(container),
+        &host,
+        &programs,
+        quad_masked,
+    );
     Ok(native_half(host, programs))
 }
 
@@ -985,6 +991,7 @@ mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
+pub(crate) mod incremental;
 mod known;
 mod make;
 mod manifest;

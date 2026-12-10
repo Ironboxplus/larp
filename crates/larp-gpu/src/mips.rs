@@ -2029,7 +2029,7 @@ const COMPACT_HEADROOM: u64 = 512 << 20;
 const COMPACT_MAX_EVERY: u64 = 1024;
 const COMPACT_MAX_BACKOFF: u64 = 256;
 /// Relocations refused in a look before it ends (no room in fuller heaps).
-const COMPACT_MOST_REFUSED: u32 = 4;
+const COMPACT_MOST_REFUSED: u32 = 16;
 
 static COMPACT_LOOKS: AtomicU64 = AtomicU64::new(0);
 static COMPACT_LAST: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -2120,7 +2120,7 @@ fn compact_look() {
     if placed.is_empty() {
         if refused > 0 {
             let prev = COMPACT_BACKOFF.load(Relaxed).clamp(1, COMPACT_MAX_BACKOFF);
-            let next_backoff = prev.saturating_mul(4).min(COMPACT_MAX_BACKOFF);
+            let next_backoff = prev.saturating_mul(2).min(COMPACT_MAX_BACKOFF);
             COMPACT_BACKOFF.store(next_backoff, Relaxed);
         }
         return;

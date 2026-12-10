@@ -207,6 +207,48 @@ pub(crate) fn identity() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+/// Per-shader active replacement fingerprints `(hash_u64, stage_code) -> blake3[..16]`
+/// for fine-grained incremental pipeline invalidation.
+pub(crate) fn active_fingerprints() -> HashMap<(u64, u8), [u8; 16]> {
+    let mut out = HashMap::new();
+    let Some(Ok(map)) = FOLDER.get() else {
+        return out;
+    };
+    for (&(hash, stage), file) in map {
+        let Some(selected) = pick_heap_variant(file) else {
+            continue;
+        };
+        let stage_code = crate::pipeline::incremental::stage_code_of_name(stage);
+        let mut h = blake3::Hasher::new();
+        h.update(b"SHREP1");
+        h.update(&(selected.bytes.len() as u64).to_le_bytes());
+        h.update(&selected.bytes);
+        h.update(&[u8::from(selected.heap)]);
+        h.update(&(selected.views.len() as u32).to_le_bytes());
+        for v in &selected.views {
+            h.update(&[v.k, v.slot, u8::from(v.positions)]);
+            h.update(&v.dword.to_le_bytes());
+        }
+        if let Some(iface) = &selected.interface {
+            h.update(&[1, u8::from(iface.strides)]);
+            h.update(&iface.group_base.unwrap_or(u32::MAX).to_le_bytes());
+            h.update(&(iface.samplers.len() as u32).to_le_bytes());
+            for &(words, cmp) in &iface.samplers {
+                for w in words {
+                    h.update(&w.to_le_bytes());
+                }
+                h.update(&[u8::from(cmp)]);
+            }
+        } else {
+            h.update(&[0]);
+        }
+        let mut fp = [0u8; 16];
+        fp.copy_from_slice(&h.finalize().as_bytes()[..16]);
+        out.insert((hash.0, stage_code), fp);
+    }
+    out
+}
+
 /// The folder's path and its files and those of its variant folders
 /// ([`attach_variants`]), each by its path in the folder and its bytes, in
 /// sorted order; a file that does not read counts by its error's kind.

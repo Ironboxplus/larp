@@ -8975,16 +8975,25 @@ impl Host {
             (|| -> windows::core::Result<()> {
                 let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(owned.len());
                 let mut buf_barriers: Vec<crate::barriers::BufferBarrier> = Vec::with_capacity(owned.len());
+                let mut any_legacy = false;
                 for send in &owned {
-                    crate::barriers::push_unique_buffer_barrier(
-                        &mut seen,
-                        &mut buf_barriers,
-                        &send.copy.buffer,
-                        [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
-                        [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COMMON],
-                    );
+                    if send.copy.enhanced_barriers() {
+                        crate::barriers::push_unique_buffer_barrier(
+                            &mut seen,
+                            &mut buf_barriers,
+                            &send.copy.buffer,
+                            [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
+                            [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COMMON],
+                        );
+                    } else {
+                        any_legacy = true;
+                    }
                 }
-                crate::barriers::record_buffers(&list, &buf_barriers);
+                if any_legacy {
+                    crate::barriers::record_wait_global(&list, crate::barriers::Wait::CopyBefore);
+                } else {
+                    crate::barriers::record_buffers(&list, &buf_barriers);
+                }
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
@@ -9064,16 +9073,25 @@ impl Host {
                 // buffers (created in the enhanced-barrier model), first.
                 let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(owned.len());
                 let mut buf_barriers: Vec<crate::barriers::BufferBarrier> = Vec::with_capacity(owned.len());
+                let mut any_legacy = false;
                 for send in &owned {
-                    crate::barriers::push_unique_buffer_barrier(
-                        &mut seen,
-                        &mut buf_barriers,
-                        &send.copy.buffer,
-                        [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
-                        [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COMMON],
-                    );
+                    if send.copy.enhanced_barriers() {
+                        crate::barriers::push_unique_buffer_barrier(
+                            &mut seen,
+                            &mut buf_barriers,
+                            &send.copy.buffer,
+                            [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
+                            [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COMMON],
+                        );
+                    } else {
+                        any_legacy = true;
+                    }
                 }
-                crate::barriers::record_buffers(&list, &buf_barriers);
+                if any_legacy {
+                    crate::barriers::record_wait_global(&list, crate::barriers::Wait::CopyBefore);
+                } else {
+                    crate::barriers::record_buffers(&list, &buf_barriers);
+                }
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
@@ -13341,19 +13359,28 @@ impl HostList {
                 FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
                 let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(fills.len());
                 let mut buf_barriers: Vec<crate::barriers::BufferBarrier> = Vec::with_capacity(fills.len());
+                let mut any_legacy = false;
                 for (_, _, shadow, _, _) in &fills {
-                    crate::barriers::push_unique_buffer_barrier(
-                        &mut seen,
-                        &mut buf_barriers,
-                        &shadow.buffer,
-                        [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
-                        [
-                            crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST,
-                            crate::barriers::ACCESS_COPY_SOURCE,
-                        ],
-                    );
+                    if shadow.enhanced_barriers() {
+                        crate::barriers::push_unique_buffer_barrier(
+                            &mut seen,
+                            &mut buf_barriers,
+                            &shadow.buffer,
+                            [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
+                            [
+                                crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST,
+                                crate::barriers::ACCESS_COPY_SOURCE,
+                            ],
+                        );
+                    } else {
+                        any_legacy = true;
+                    }
                 }
-                crate::barriers::record_buffers(list, &buf_barriers);
+                if any_legacy {
+                    crate::barriers::record_wait_global(list, crate::barriers::Wait::CopyBefore);
+                } else {
+                    crate::barriers::record_buffers(list, &buf_barriers);
+                }
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
                     list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
@@ -13643,6 +13670,20 @@ impl HostList {
         len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
         let padded = len.max(1).next_multiple_of(256);
+        let (buffer, _, at) = self.card_constants_in(shadow, address, len, padded)?;
+        Some((buffer, at))
+    }
+
+    /// [`Self::card_constants_at`] with trailing zeros up to `end` (rounded to
+    /// 256 bytes) when a buffer view extends past the shadow's tail.
+    pub(crate) fn card_constants_padded_at(
+        &self,
+        shadow: &crate::shadow::Shadow,
+        address: u64,
+        len: u64,
+        end: u64,
+    ) -> Option<(ID3D12Resource, u64)> {
+        let padded = end.max(len).max(1).next_multiple_of(256);
         let (buffer, _, at) = self.card_constants_in(shadow, address, len, padded)?;
         Some((buffer, at))
     }

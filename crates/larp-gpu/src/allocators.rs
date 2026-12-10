@@ -22,7 +22,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -32,10 +32,24 @@ pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
 const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
 
+/// Per-thread free pool keeping reset command allocators affine to the
+/// recording thread that created/used them (reduces global `FREE` mutex
+/// contention across recording threads; drains back to `FREE` on thread exit).
+struct Home {
+    free: Mutex<[Vec<Arc<Pooled>>; 2]>,
+}
+
+impl Home {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { free: Mutex::new([Vec::new(), Vec::new()]) })
+    }
+}
+
 /// One allocator and what it is used for.
 struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
+    home: Mutex<Weak<Home>>,
     state: Mutex<State>,
 }
 
@@ -114,13 +128,19 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    let home = pooled.home.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+    if let Some(home) = home {
+        home.free.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    } else {
+        FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    }
 }
 
 /// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
     by_kind: [Vec<Arc<Pooled>>; 2],
+    home: Option<Arc<Home>>,
 }
 
 fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
@@ -170,11 +190,18 @@ impl Taken {
 impl Drop for Taken {
     fn drop(&mut self) {
         self.let_go();
+        if let Some(home) = self.home.take() {
+            let drained = std::mem::take(&mut *home.free.lock().unwrap_or_else(|e| e.into_inner()));
+            let mut global = FREE.lock().unwrap_or_else(|e| e.into_inner());
+            for (kind, mut list) in drained.into_iter().enumerate() {
+                global[kind].append(&mut list);
+            }
+        }
     }
 }
 
 thread_local! {
-    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()] }) };
+    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()], home: None }) };
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
@@ -196,7 +223,8 @@ fn open_with<T>(
             match found {
                 Some(p) => Ok(p),
                 None => {
-                    let p = take(kind, true)?;
+                    let home = taken.home.get_or_insert_with(Home::new).clone();
+                    let p = take(kind, true, Some(&home))?;
                     claim(&p, frame);
                     taken.by_kind[kind].push(p.clone());
                     Ok(p)
@@ -205,7 +233,7 @@ fn open_with<T>(
         })
         .unwrap_or_else(|_| {
             // The thread is ending: one allocator for this list alone.
-            let p = take(kind, false)?;
+            let p = take(kind, false, None)?;
             claim(&p, frame);
             Ok(p)
         })?;
@@ -231,11 +259,19 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 }
 
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
-/// or by one list alone.
-fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+/// or by one list alone. Prefers this thread's affine `home` pool before
+/// touching the global `FREE` stack.
+fn take(kind: usize, taken: bool, home: Option<&Arc<Home>>) -> windows::core::Result<Arc<Pooled>> {
+    let kept = home
+        .and_then(|h| h.free.lock().unwrap_or_else(|e| e.into_inner())[kind].pop())
+        .or_else(|| FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop());
     let pooled = match kept {
-        Some(p) => p,
+        Some(p) => {
+            if let Some(h) = home {
+                *p.home.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(h);
+            }
+            p
+        }
         None => {
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
@@ -244,7 +280,8 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, state: Mutex::default() })
+            let weak_home = home.map(Arc::downgrade).unwrap_or_default();
+            Arc::new(Pooled { allocator, kind, home: Mutex::new(weak_home), state: Mutex::default() })
         }
     };
     lock(&pooled).taken = taken;

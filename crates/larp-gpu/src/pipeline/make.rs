@@ -198,8 +198,11 @@ impl Pending {
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
-        // (`super::manifest`): no translation, no root signature.
-        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        // (`super::manifest`): no translation, no root signature. Under
+        // incremental mode, only pipelines with a dirty shader or root feature
+        // bypass `Warm::Skip`.
+        let dirty = super::incremental::is_pipeline_dirty(&self.key, &self.shaders);
+        let expected = if warming && !dirty { super::manifest::expected(&self.key) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
             warming,
@@ -207,6 +210,19 @@ impl Pending {
             expected.as_deref().is_some_and(super::blobs::on_disk),
         );
         let skip = decision == super::manifest::Warm::Skip;
+        let note_root = || {
+            let mut stage_names = Vec::with_capacity(self.shaders.len());
+            let mut hosts = Vec::with_capacity(self.shaders.len());
+            for s in &self.shaders {
+                if let Some(t) = s.translated() {
+                    stage_names.push(s.stage);
+                    hosts.push(&t.host);
+                }
+            }
+            if !hosts.is_empty() {
+                super::incremental::note_pipeline_root(&self.key, &stage_names, &hosts);
+            }
+        };
         let warmed = warm_or_make(
             skip,
             || {
@@ -221,6 +237,7 @@ impl Pending {
                 };
                 if made.is_some() || passed {
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    note_root();
                 } else if !checked {
                     super::manifest::forget(&self.key);
                 }
@@ -233,6 +250,7 @@ impl Pending {
                 if made.is_some() {
                     let name = super::blobs::take_last_name();
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    note_root();
                 }
                 made
             },
@@ -1552,15 +1570,38 @@ fn listed() {
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
+        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
+        let prewarm_mode = super::incremental::prewarm_mode(preload);
         let with_variant = super::created::quads();
-        let [mut queued, mut variants] = [0u64; 2];
+        let drawn_set = if prewarm_mode == super::incremental::PrewarmMode::Hot {
+            Some(super::created::drawn())
+        } else {
+            None
+        };
+        let [mut queued, mut variants, mut cold_warm, mut cold_deferred] = [0u64; 4];
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
-            queue(&p);
-            queued += 1;
+            let is_hot = prewarm_mode == super::incremental::PrewarmMode::All
+                || p.computes()
+                || with_variant.contains(p.key())
+                || drawn_set.as_ref().is_none_or(|d| d.contains(p.key()));
+            if is_hot {
+                queue(&p);
+                queued += 1;
+            } else if super::manifest::mode() == super::manifest::Mode::On
+                && !super::incremental::is_pipeline_dirty(p.key(), &p.shaders)
+                && super::manifest::expected(p.key()).as_deref().is_some_and(super::blobs::on_disk)
+            {
+                p.warmed.store(true, Ordering::Relaxed);
+                super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+                super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
+                cold_warm += 1;
+            } else {
+                cold_deferred += 1;
+            }
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
             // quad sample mask (the title's dithered fade-in), not only those
             // an earlier run's draw asked a variant of. An unseen variant is
@@ -1575,7 +1616,7 @@ fn listed() {
             // starts. `takes_quad_mask` keeps the guess to pipelines that can
             // take the mask at all.
             if let Some(g) = p.graphics.as_deref()
-                && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
+                && (with_variant.contains(p.key()) || (is_hot && quad_prewarm() && g.takes_quad_mask()))
             {
                 queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
@@ -1595,8 +1636,11 @@ fn listed() {
             None => 0,
         };
         tracing::info!(
-            listed = queued + without_shader,
+            listed = queued + cold_warm + cold_deferred + without_shader,
+            ?prewarm_mode,
             queued,
+            cold_warm,
+            cold_deferred,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,

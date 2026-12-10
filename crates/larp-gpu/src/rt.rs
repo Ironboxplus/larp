@@ -2649,6 +2649,21 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+/// Promotes static and rehydrated non-updatable BLASes to `PREFER_FAST_TRACE`
+/// (clearing mutually exclusive `PREFER_FAST_BUILD`) while leaving TLASes and
+/// dynamic/updatable BLASes untouched.
+fn effective_build_flags(top: bool, flags: u32) -> u32 {
+    const ALLOW_UPDATE: u32 = 0x1;
+    const PREFER_FAST_TRACE: u32 = 0x4;
+    const PREFER_FAST_BUILD: u32 = 0x8;
+    const PERFORM_UPDATE: u32 = 0x20;
+    if !top && (flags & (ALLOW_UPDATE | PERFORM_UPDATE)) == 0 {
+        (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE
+    } else {
+        flags
+    }
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -2658,6 +2673,7 @@ fn host_inputs(
     geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
     instances: u64,
 ) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    let flags = effective_build_flags(top, flags);
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: if top {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
@@ -5472,5 +5488,25 @@ mod live_parts_tests {
         // Same AS buffer and no positions copy: single barrier.
         let (targets, len) = pre_copy_uav_targets(1u32, 1, None);
         assert_eq!(&targets[..len], &[1]);
+    }
+
+    #[test]
+    fn effective_build_flags_promotes_static_blas_only() {
+        use super::effective_build_flags;
+
+        // Static / rehydrated BLAS (no ALLOW_UPDATE, no PERFORM_UPDATE): promoted to PREFER_FAST_TRACE (0x4),
+        // clearing PREFER_FAST_BUILD (0x8) while preserving ALLOW_COMPACTION (0x2).
+        assert_eq!(effective_build_flags(false, 0x0), 0x4);
+        assert_eq!(effective_build_flags(false, 0x8), 0x4);
+        assert_eq!(effective_build_flags(false, 0xA), 0x6);
+        assert_eq!(effective_build_flags(false, 0x4), 0x4);
+
+        // Dynamic/updatable BLAS (ALLOW_UPDATE=0x1 or PERFORM_UPDATE=0x20): untouched.
+        assert_eq!(effective_build_flags(false, 0x9), 0x9);
+        assert_eq!(effective_build_flags(false, 0x29), 0x29);
+
+        // TLAS: untouched regardless of flags.
+        assert_eq!(effective_build_flags(true, 0x0), 0x0);
+        assert_eq!(effective_build_flags(true, 0x8), 0x8);
     }
 }

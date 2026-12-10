@@ -89,8 +89,11 @@ static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f
 
 struct Heaps {
     D3D12MA::Allocator* allocator;
-    // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
-    D3D12MA::Pool* pools[3];
+    // [0] medium non-target textures (< 2 MiB), [1] targets, [2] small 4 KiB
+    // non-target textures (<= 128 KiB), [3] large non-target textures (>= 2 MiB).
+    // Separating large streamed mip chains from medium textures prevents medium
+    // allocations from pinning and fragmenting 32 MiB heaps needed by large mips.
+    D3D12MA::Pool* pools[4];
     UINT64 block;
     // The bytes of pieces taken in each heap of the pools, by heap.
     std::mutex lock;
@@ -186,7 +189,7 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
     for (D3D12MA::Pool*& pool : made->pools) pool = nullptr;
     made->block = block;
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made->allocator);
-    for (int i = 0; SUCCEEDED(hr) && i < 3; ++i) {
+    for (int i = 0; SUCCEEDED(hr) && i < 4; ++i) {
         D3D12MA::POOL_DESC pool = {};
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
@@ -285,7 +288,16 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         hr = heaps->allocator->AllocateMemory(&own, info, &allocation);
         *how = 2;
     } else {
-        pool = on_small ? 2 : target;
+        static const UINT64 LARGE_MIN = 2ULL << 20;
+        if (on_small) {
+            pool = 2;
+        } else if (target) {
+            pool = 1;
+        } else if (heaps->block >= (8ULL << 20) && info->SizeInBytes >= LARGE_MIN) {
+            pool = 3;
+        } else {
+            pool = 0;
+        }
         const D3D12MA::ALLOCATION_FLAGS fit = texheap_fit(heaps->block);
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[pool];
@@ -380,29 +392,62 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
     *count = 0;
     *free = 0;
     guarded([&]() -> HRESULT {
-        std::vector<std::pair<UINT64, ID3D12Heap*>> found;
-        UINT64 elsewhere = 0;
+        struct SparseEntry {
+            UINT64 taken;
+            int pool;
+            ID3D12Heap* heap;
+        };
+        std::vector<SparseEntry> found;
+        UINT64 elsewhere_by_pool[4] = {0, 0, 0, 0};
+        UINT64 sparse_count_by_pool[4] = {0, 0, 0, 0};
+        UINT64 max_sparse_taken_by_pool[4] = {0, 0, 0, 0};
         {
             std::lock_guard<std::mutex> g(heaps->lock);
             for (const auto& [heap, held] : heaps->taken) {
                 // A target's heap is in the map too; its pieces are never moved.
-                if (held.pool == 1) continue;
+                if (held.pool == 1 || held.pool < 0 || held.pool >= 4) continue;
                 const UINT64 taken = held.taken;
                 if (taken * 1000 <= heaps->block * most) {
                     growth();
-                    found.emplace_back(taken, heap);
+                    found.push_back(SparseEntry{taken, held.pool, heap});
+                    sparse_count_by_pool[held.pool] += 1;
+                    if (taken > max_sparse_taken_by_pool[held.pool]) {
+                        max_sparse_taken_by_pool[held.pool] = taken;
+                    }
                 } else {
-                    elsewhere += heaps->block - (std::min)(taken, heaps->block);
+                    elsewhere_by_pool[held.pool] += heaps->block - (std::min)(taken, heaps->block);
                 }
             }
         }
-        std::sort(found.begin(), found.end());
-        // Written only once the list is whole: a failure above leaves the empty answer.
-        for (const auto& [taken, heap] : found) {
-            if (*count == cap) break;
-            sparse[(*count)++] = reinterpret_cast<UINT64>(heap);
+        std::sort(found.begin(), found.end(), [](const SparseEntry& a, const SparseEntry& b) {
+            return a.taken < b.taken;
+        });
+        // Account per-pool reachable free space: either denser non-sparse heaps
+        // in the SAME pool, or when >=2 sparse heaps exist in the SAME pool the
+        // free room of the densest sparse heap (so two 30%/40% heaps coalesce).
+        UINT64 pool_free[4] = {0, 0, 0, 0};
+        for (int p = 0; p < 4; ++p) {
+            if (p == 1) continue;
+            UINT64 avail = elsewhere_by_pool[p];
+            if (avail == 0 && sparse_count_by_pool[p] >= 2) {
+                avail = heaps->block - (std::min)(max_sparse_taken_by_pool[p], heaps->block);
+            }
+            pool_free[p] = avail;
         }
-        *free = elsewhere;
+        // Written only once the list is whole: a failure above leaves the empty answer.
+        UINT64 total_free = 0;
+        bool counted_pool[4] = {false, false, false, false};
+        for (const SparseEntry& e : found) {
+            if (pool_free[e.pool] == 0) continue;
+            if (!counted_pool[e.pool]) {
+                counted_pool[e.pool] = true;
+                total_free += pool_free[e.pool];
+            }
+            if (*count < cap) {
+                sparse[(*count)++] = reinterpret_cast<UINT64>(e.heap);
+            }
+        }
+        *free = total_free;
         return S_OK;
     });
 }

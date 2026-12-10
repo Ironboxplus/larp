@@ -1332,7 +1332,28 @@ fn bindings(
     }
     let n = LISTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     tracing::debug!(dwords, direct, pipelines = n, "host root signature: past 64 dwords, constant views read through the lists");
-    bindings_as(stages, &promoted, &none, hoist).or(Some(made))
+    // Quad-mask pixel variants have no `lists` translation (`translation(s, true, _)`
+    // always picks `quad_translated`), so keep `lists = false` on quad stages and
+    // table all of their promoted constant views to 1-dword descriptor tables.
+    let fallback_lists: Vec<bool> = made
+        .2
+        .iter()
+        .zip(stages)
+        .map(|(s, &(_, _, quad))| !quad && !s.plan.direct.is_empty())
+        .collect();
+    let quad_tabled: Vec<Vec<u8>> = made
+        .2
+        .iter()
+        .zip(stages)
+        .map(|(s, &(_, _, quad))| {
+            if quad {
+                s.plan.direct.iter().map(|d| d.root_slot).collect()
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    bindings_as(stages, &fallback_lists, &quad_tabled, hoist).or(Some(made))
 }
 
 /// The dwords D3D12 allows a root signature.

@@ -38,6 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const FILE: &str = "warm-manifest-v1.bin";
+const PREV_FILE: &str = "warm-manifest-v1.prev.bin";
 const MAGIC: &[u8; 8] = b"VICMAN01";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
@@ -49,8 +50,14 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 20] = [
+const RUNTIME_ONLY: [&str; 26] = [
     "LARP_PRELOAD",
+    "LARP_PREWARM_MODE",
+    "LARP_INCREMENTAL_CACHE",
+    "LARP_RECOMPILE_TARGETS",
+    "LARP_KEEP_SRV_LAYOUT",
+    "LARP_SUBRENDER_ASYNC_COMPUTE",
+    "LARP_SHARED_TABLES",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
@@ -141,6 +148,9 @@ struct State {
     entries: Entries,
     /// Changed since the file was read or written.
     dirty: bool,
+    /// Whether the previous generation's manifest has already been snapshotted
+    /// to [`PREV_FILE`] during this session for 2-generation rollback support.
+    prev_saved: bool,
 }
 
 static MANIFEST: OnceLock<Loaded> = OnceLock::new();
@@ -168,11 +178,19 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
+    let incremental = super::incremental::enabled();
+    if incremental {
+        super::incremental::load(dir, *crate::shader_cache::strict_build());
+    }
     let Some(identity) = identity_now(dir) else { return };
     let path = dir.join(FILE);
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
             Some(entries) => (entries, "this build's"),
+            None if incremental => match decode_incremental(&bytes) {
+                Some(entries) => (entries, "incremental cross-build reuse"),
+                None => (Entries::new(), "corrupt, replaced at the next save"),
+            },
             None => (Entries::new(), "another build's, replaced at the next save"),
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
@@ -182,13 +200,24 @@ pub(crate) fn load() {
         }
     };
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let loaded = Loaded {
+        mode,
+        path,
+        identity,
+        state: Mutex::new(State { entries, dirty: false, prev_saved: false }),
+    };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
     let ms = began.elapsed().as_millis() as u64;
     if count > 0 {
-        tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
+        tracing::info!(
+            entries = count,
+            source = found,
+            ?mode,
+            ms,
+            "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
+        );
     } else {
         tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
     }
@@ -268,14 +297,23 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
 pub(crate) fn flush() -> Option<io::Result<usize>> {
     let loaded = MANIFEST.get()?;
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    let entries: Vec<([u8; 16], [u8; 16])> = {
+    let (entries, snapshot_prev): (Vec<([u8; 16], [u8; 16])>, bool) = {
         let mut state = state(loaded);
         if !state.dirty {
             return None;
         }
         state.dirty = false;
-        state.entries.iter().map(|(k, v)| (*k, *v)).collect()
+        let snapshot_prev = !state.prev_saved;
+        state.prev_saved = true;
+        (state.entries.iter().map(|(k, v)| (*k, *v)).collect(), snapshot_prev)
     };
+    if snapshot_prev
+        && loaded.path.is_file()
+        && let Ok(prev_bytes) = std::fs::read(&loaded.path)
+    {
+        let prev_path = loaded.path.with_file_name(PREV_FILE);
+        let _ = write_whole(&prev_path, &prev_bytes);
+    }
     let count = entries.len();
     let bytes = encode(&loaded.identity, entries);
     match write_whole(&loaded.path, &bytes) {
@@ -300,9 +338,22 @@ fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
     if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()..HEADER] != identity[..] {
         return None;
     }
+    decode_records(&bytes[HEADER..])
+}
+
+/// The file's entries regardless of its whole-build `identity` header, for
+/// fine-grained per-shader incremental reuse across `larp.exe` rebuilds.
+fn decode_incremental(bytes: &[u8]) -> Option<Entries> {
+    if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC {
+        return None;
+    }
+    decode_records(&bytes[HEADER..])
+}
+
+fn decode_records(body: &[u8]) -> Option<Entries> {
     let mut entries = Entries::new();
     // `chunks_exact` leaves a torn last record out.
-    for record in bytes[HEADER..].chunks_exact(RECORD) {
+    for record in body.chunks_exact(RECORD) {
         let (key, name) = record.split_at(16);
         if let (Ok(key), Ok(name)) = (key.try_into(), name.try_into()) {
             entries.insert(key, name);
@@ -865,5 +916,24 @@ mod tests {
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
+    }
+
+    #[test]
+    fn decode_incremental_reuses_entries_across_identity_changes() {
+        let old_id = [0x11u8; IDENTITY];
+        let new_id = [0x22u8; IDENTITY];
+        let entries = vec![(name(1), name(2)), (name(3), name(4))];
+        let bytes = encode(&old_id, entries.clone());
+        let expected: Entries = entries.into_iter().collect();
+
+        // Strict decode rejects mismatched identity; incremental decode preserves all entries.
+        assert_eq!(decode(&bytes, &new_id), None);
+        assert_eq!(decode_incremental(&bytes), Some(expected));
+
+        // Corrupt magic or truncated header is still rejected.
+        let mut bad = bytes.clone();
+        bad[0] ^= 0xFF;
+        assert_eq!(decode_incremental(&bad), None);
+        assert_eq!(decode_incremental(&bytes[..HEADER - 1]), None);
     }
 }

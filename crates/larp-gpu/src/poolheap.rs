@@ -287,20 +287,32 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
+/// Scales two alias-pool members' console byte intersection `common` into the
+/// maximum host overlap allowed between them (#1816): on console, two members
+/// sharing physical pages often overlap on only part of their bytes, and the
+/// title reads edge texels left intact in the non-overlapping tail after an
+/// `UNDEFINED` barrier.
+fn allow_overlap_bytes(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b: u64) -> u64 {
+    let scale = |bytes: u64, size: u64| -> u64 {
+        if bytes == 0 {
+            return 0;
+        }
+        (u128::from(common.min(bytes)) * u128::from(size) / u128::from(bytes)) as u64
+    };
+    scale(bytes_a, size_a).min(scale(bytes_b, size_b))
+}
+
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
     // (The pages come in address order.)
-    let under = |from: usize, to: usize| {
-        let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
-        pages[first..].iter().take_while(move |p| p.0 < to).map(|p| p.1)
-    };
     struct One {
         address: usize,
         desc: D3D12_RESOURCE_DESC,
         size: u64,
         alignment: u64,
         heap: usize,
+        bytes: u64,
     }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
@@ -314,13 +326,20 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let mut ones: Vec<One> = Vec::new();
-    let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+    // Per physical page: `(member_idx, lo_in_page, hi_in_page)` for #1816 overlap bounds.
+    let mut by_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
         // One the title gave no pages has no memory of the pool's.
+        let first = pages.partition_point(|p| p.0 < address & !(PAGE - 1));
+        let idx = ones.len();
         let mut any = false;
-        for page in under(address, m.end) {
-            by_page.entry(page).or_default().push(ones.len());
-            any = true;
+        for &(va, page) in pages[first..].iter().take_while(|p| p.0 < m.end) {
+            let lo = address.max(va) - va;
+            let hi = m.end.min(va + PAGE) - va;
+            if hi > lo {
+                by_page.entry(page).or_default().push((idx, lo, hi));
+                any = true;
+            }
         }
         if !any {
             continue;
@@ -331,7 +350,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             // SAFETY: a plain query on a live device.
             let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
             if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
-                by_page.values_mut().for_each(|v| v.retain(|&i| i != ones.len()));
+                by_page.values_mut().for_each(|v| v.retain(|&(i, _, _)| i != idx));
                 continue;
             }
             // What it takes made castable, where the host says: no less
@@ -342,32 +361,58 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        ones.push(One {
+            address,
+            desc: m.desc,
+            size,
+            alignment,
+            heap: if one_heap { 0 } else { kind(&m.desc) },
+            bytes: (m.end - address) as u64,
+        });
     }
-    let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
+    let n = ones.len();
+    let mut common: Vec<u64> = vec![0; n * n];
     for there in by_page.values() {
-        for &i in there {
-            for &j in there {
-                shares[i][j] = i != j;
+        for &(i, a0, a1) in there {
+            for &(j, b0, b1) in there {
+                if i != j {
+                    let lo = a0.max(b0);
+                    let hi = a1.min(b1);
+                    if hi > lo {
+                        common[i * n + j] += (hi - lo) as u64;
+                    }
+                }
             }
         }
     }
-    // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where everything placed that it would overlap shares a page
-    // with it.
-    let mut order: Vec<usize> = (0..ones.len()).collect();
+    // Largest first, each at the lowest offset (0, or the end of one placed)
+    // where everything placed that it would overlap shares console bytes with
+    // it by at least the host overlap (scaled to each member's host size, #1816).
+    let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
     let heaps_n = if one_heap { 1 } else { 3 };
     let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
     let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-    let mut offsets = vec![0u64; ones.len()];
+    let mut offsets = vec![0u64; n];
     for &i in &order {
         let one = &ones[i];
         let there = &mut placed[one.heap];
         let at = ends[one.heap]
             .iter()
             .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
+            .find(|&at| {
+                there.iter().all(|&(from, to, j)| {
+                    if to <= at || from >= at + one.size {
+                        return true;
+                    }
+                    let c = common[i * n + j];
+                    if c == 0 {
+                        return false;
+                    }
+                    let overlap = to.min(at + one.size) - from.max(at);
+                    overlap <= allow_overlap_bytes(c, one.bytes, one.size, ones[j].bytes, ones[j].size)
+                })
+            })
             .unwrap_or(0);
         offsets[i] = at;
         there.push((at, at + one.size, i));
@@ -493,4 +538,22 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allow_overlap_bytes;
+
+    #[test]
+    fn allow_overlap_bytes_scales_partial_console_overlap_and_rejects_disjoint() {
+        // Zero console overlap -> zero allowed host overlap.
+        assert_eq!(allow_overlap_bytes(0, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 0);
+        // Zero title bytes -> fail closed (0).
+        assert_eq!(allow_overlap_bytes(64 << 10, 0, 4 << 20, 2 << 20, 2 << 20), 0);
+        // 50% console overlap of member A (1 MiB of 2 MiB, host size 4 MiB -> 2 MiB)
+        // vs 25% of member B (1 MiB of 4 MiB, host size 4 MiB -> 1 MiB) -> min = 1 MiB.
+        assert_eq!(allow_overlap_bytes(1 << 20, 2 << 20, 4 << 20, 4 << 20, 4 << 20), 1 << 20);
+        // Full console overlap of a smaller member caps at its full host size.
+        assert_eq!(allow_overlap_bytes(2 << 20, 2 << 20, 2 << 20, 4 << 20, 8 << 20), 2 << 20);
+    }
 }

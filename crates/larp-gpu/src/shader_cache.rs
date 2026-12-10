@@ -149,22 +149,29 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+pub(crate) fn strict_build() -> &'static [u8; 32] {
+    build()
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     match CACHE.get() {
-        Some(cache) => cached(
-            cache,
-            id,
-            build(),
-            larp_shader::emit::host_uses_wave32(),
-            larp_shader::emit::differs_by_diagnostics(container),
-            &larp_shader::emit::rules_for(container),
-            container,
-            translate,
-        ),
+        Some(cache) => {
+            let effective_build = crate::pipeline::incremental::resolve_shader_build_key(container, build);
+            cached(
+                cache,
+                id,
+                &effective_build,
+                larp_shader::emit::host_uses_wave32(),
+                larp_shader::emit::differs_by_diagnostics(container),
+                &larp_shader::emit::rules_for(container),
+                container,
+                translate,
+            )
+        }
         None => translate(container),
     }
 }

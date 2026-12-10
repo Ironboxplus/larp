@@ -4516,8 +4516,8 @@ impl State {
                     let gpu = unsafe { shadow.buffer.GetGPUVirtualAddress() };
                     return Some(gpu + offset);
                 }
-                let copy = u64::from(size.min(d.end));
-                let gpu = list.card_constants_padded(&shadow, address, copy, end);
+                let copy = u64::from(size.min(d.end)).min(shadow.left(address));
+                let gpu = (copy > 0).then(|| list.card_constants_padded(&shadow, address, copy, end)).flatten();
                 if gpu.is_none() {
                     once!("table constant view: no memory for its root SRV's bytes, it reads zeros");
                 }
@@ -4634,9 +4634,18 @@ impl State {
                     host.raw_at(index, &shadow.buffer, offset, u64::from(size));
                     return Some(host.gpu_handle(index).ptr);
                 }
-                if let Some((buf, off)) = list.card_constants_at(&shadow, address, u64::from(size)) {
-                    host.raw_at(index, &buf, off, raw_len);
-                    return Some(host.gpu_handle(index).ptr);
+                let copy = u64::from(size).min(shadow.left(address));
+                if copy == u64::from(size) {
+                    if let Some((buf, off)) = list.card_constants_at(&shadow, address, copy) {
+                        host.raw_at(index, &buf, off, raw_len);
+                        return Some(host.gpu_handle(index).ptr);
+                    }
+                } else if copy > 0 {
+                    let padded_end = u64::from(size.min(d.end)).max(copy).next_multiple_of(256);
+                    if let Some((buf, off)) = list.card_constants_padded_at(&shadow, address, copy, padded_end) {
+                        host.raw_at(index, &buf, off, padded_end.min(raw_len));
+                        return Some(host.gpu_handle(index).ptr);
+                    }
                 }
                 // Do NOT fall through to stale CPU scratch when a GPU shadow exists.
                 once!("table constant view: no memory for its one-view table's bytes, it reads zeros");
