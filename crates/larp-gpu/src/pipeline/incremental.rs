@@ -90,23 +90,13 @@ const ALL_CAPABILITY_BITS: u64 = !0xFu64;
 
 /// Per-feature compiler pass version table.
 ///
-/// Every entry starts at `0` (frozen `f74d75bc` baseline). Compiler
-/// optimizations bump ONLY the specific feature bit(s) they modify; shaders
-/// without those feature bits set are never invalidated (VS/PS remain at `0`
-/// and reuse 100% of cached DXILs/PSOs via `HostShader::packed_shifts` ABI
-/// coexistence).
-pub(crate) const PASS_VERSION: [u16; 64] = {
-    let mut v = [0u16; 64];
-    // Wave 2 compute pass: moving white water fix (`DEFAULT_ALL` disables
-    // LICM/HOIST/MASKED_SELECT/BARRIERS, drops 4d63a161 compare fold, reverts
-    // Round 2/3 FP16) + FFMA + t252 packed shifts + Ubfe/Ibfe + cold fault-ring
-    // URem hoisting (also covers 100% of RQ and MEM_VM shaders).
-    v[2] = 1; // FEAT_STAGE_COMPUTE
-    // Wave 2 mesh pass: 1-Wave32 mesh folding + FFMA + t252 packed shifts +
-    // DEFAULT_ALL (only drawn-pipelines.txt mesh PSOs prewarm in Hot mode).
-    v[3] = 1; // FEAT_STAGE_MESH
-    v
-};
+/// Every entry stays at `0` (frozen `f74d75bc` baseline) so upgrading `larp.exe`
+/// NEVER triggers stage-wide or whole-cache cascade recompilation: all existing
+/// cached shaders and pipelines remain valid via `HostShader::packed_shifts` ABI
+/// coexistence. Selective per-shader recompilation is driven by
+/// `recompile-targets.txt` (profile-guided hot shaders / specific bug fixes) and
+/// automatic per-file `diff_replacements` for replacement shaders.
+pub(crate) const PASS_VERSION: [u16; 64] = [0; 64];
 
 // --- Fine-grained root-signature feature bitmask (`u32`) ---
 #[allow(dead_code)]
